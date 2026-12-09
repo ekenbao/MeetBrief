@@ -26,7 +26,7 @@
 # 编译生成 build/MeetBrief.app
 bash build.sh
 
-# 打包为可分发压缩包 dist/MeetBrief-1.0.0-macOS-arm64.zip（在本机终端运行还会同时生成 .dmg）
+# 打包为可分发压缩包 dist/MeetBrief-1.1.0-macOS-arm64.zip（在本机终端运行还会同时生成 .dmg）
 bash package.sh
 ```
 

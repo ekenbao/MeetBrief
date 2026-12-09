@@ -851,24 +851,26 @@ struct DotMatrixLogoView: View {
 
 struct VUMeterView: View {
     @EnvironmentObject var tm: ThemeManager
-    let level: CGFloat
+    let meter: AudioMeterModel
     let isRecording: Bool
 
     private let segments = 10
 
     var body: some View {
         let p = tm.p
-        let activeCount = isRecording ? max(1, Int((level * CGFloat(segments)).rounded())) : 0
-        HStack(spacing: 3) {
-            ForEach(0..<2, id: \.self) { ch in
-                VStack(spacing: 2) {
-                    ForEach((0..<segments).reversed(), id: \.self) { idx in
-                        let lit = idx < (ch == 0 ? activeCount : max(0, activeCount - 1))
-                        let segColor: Color = idx >= 8 ? p.accent : (idx >= 6 ? p.amber : p.emerald)
-                        Rectangle()
-                            .fill(lit ? segColor : p.border.opacity(0.75))
-                            .frame(width: 7, height: 2.2)
-                            .shadow(color: lit ? segColor.opacity(0.6) : .clear, radius: 2)
+        TimelineView(.periodic(from: .now, by: 0.1)) { _ in
+            let level = meter.currentLevel()
+            let activeCount = isRecording ? max(1, Int((level * CGFloat(segments)).rounded())) : 0
+            HStack(spacing: 3) {
+                ForEach(0..<2, id: \.self) { ch in
+                    VStack(spacing: 2) {
+                        ForEach((0..<segments).reversed(), id: \.self) { idx in
+                            let lit = idx < (ch == 0 ? activeCount : max(0, activeCount - 1))
+                            let segColor: Color = idx >= 8 ? p.accent : (idx >= 6 ? p.amber : p.emerald)
+                            Rectangle()
+                                .fill(lit ? segColor : p.border.opacity(0.75))
+                                .frame(width: 7, height: 2.2)
+                        }
                     }
                 }
             }
@@ -878,95 +880,81 @@ struct VUMeterView: View {
 
 struct LiveWaveformView: View {
     @EnvironmentObject var tm: ThemeManager
-    let levels: [CGFloat]
+    let meter: AudioMeterModel
     let isRecording: Bool
 
     var body: some View {
         let p = tm.p
-        let isInst = tm.theme == .instrument
-        HStack(spacing: 0) {
-            ZStack {
-                HStack(spacing: 0) {
-                    ForEach(0..<8, id: \.self) { _ in
-                        Spacer()
-                        Rectangle().fill(p.border.opacity(0.45)).frame(width: 0.5)
-                    }
-                    Spacer()
-                }
-                VStack(spacing: 0) {
-                    Spacer()
-                    Rectangle().fill(p.border.opacity(0.55)).frame(height: 0.5)
-                    Spacer()
-                    Rectangle().fill(p.borderStrong.opacity(0.65)).frame(height: 0.6)
-                    Spacer()
-                    Rectangle().fill(p.border.opacity(0.55)).frame(height: 0.5)
-                    Spacer()
-                }
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !isRecording)) { timeline in
+            let time = timeline.date.timeIntervalSinceReferenceDate
+            Canvas { ctx, size in
+                let w = size.width
+                let h = size.height
+                let midY = h / 2.0
+                let padX: CGFloat = 10
 
-                HStack(alignment: .center, spacing: 2) {
-                    ForEach(Array(levels.enumerated()), id: \.offset) { _, level in
-                        let clamped = max(0.04, min(1.0, level))
-                        let barHeight = clamped * 68
-                        Rectangle()
-                            .fill(isRecording ? p.accent.opacity(0.55 + 0.45 * clamped) : p.textMuted.opacity(0.35))
-                            .frame(maxWidth: .infinity)
-                            .frame(height: barHeight)
-                            .shadow(color: isRecording ? p.accent.opacity(0.35) : .clear, radius: 2)
-                            .animation(.interpolatingSpring(stiffness: 300, damping: 26), value: clamped)
-                    }
-                }
-                .padding(.horizontal, 8)
-            }
+                // 安静的中心基线
+                var baseline = Path()
+                baseline.move(to: CGPoint(x: padX, y: midY))
+                baseline.addLine(to: CGPoint(x: w - padX, y: midY))
+                ctx.stroke(baseline, with: .color(p.border.opacity(0.45)), lineWidth: 0.6)
 
-            VStack {
-                Text("0dB")
-                Spacer()
-                Text("-12")
-                Spacer()
-                Text("-24")
-            }
-            .font(p.metaFont(8.5))
-            .foregroundStyle(p.textMuted)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 5)
-            .background(p.bgSidebar.opacity(0.6))
-            .overlay(Rectangle().fill(p.border).frame(width: 0.6), alignment: .leading)
-        }
-        .frame(height: 72)
-        .overlay(alignment: .bottom) {
-            if isInst {
-                HStack {
-                    Text("-15s")
-                    Spacer()
-                    Text("-10s")
-                    Spacer()
-                    Text("-05s")
-                    Spacer()
-                    Text(isRecording ? "LIVE" : "00:00")
-                        .foregroundStyle(isRecording ? p.accent : p.textMuted)
+                guard isRecording else { return }
+
+                let amp = meter.nextVisualLevel()
+                let maxReach = (h * 0.42) * max(0.10, min(1.0, amp * 1.15))
+
+                let waves: [(freq: Double, speed: Double, phase: Double, scale: Double, width: CGFloat, opacity: Double, filled: Bool)] = [
+                    (2.3, 4.2, 0.0, 1.00, 2.0, 0.92, true),
+                    (3.4, -3.1, 1.4, 0.62, 1.3, 0.45, false),
+                    (1.6, 2.5, 2.7, 0.42, 1.0, 0.24, false)
+                ]
+
+                let samples = 72
+                let span = w - padX * 2
+
+                for wave in waves {
+                    var path = Path()
+                    var fillPath = Path()
+
+                    for i in 0...samples {
+                        let normX = Double(i) / Double(samples)
+                        let x = padX + CGFloat(normX) * span
+                        // Hann 窗函数让两端自然收拢到中心线
+                        let window = pow(sin(Double.pi * normX), 1.4)
+                        let theta = normX * Double.pi * 2.0 * wave.freq - time * wave.speed + wave.phase
+                        let yOffset = sin(theta) * Double(maxReach) * wave.scale * window
+                        let pt = CGPoint(x: x, y: midY + CGFloat(yOffset))
+
+                        if i == 0 {
+                            path.move(to: pt)
+                            fillPath.move(to: CGPoint(x: x, y: midY))
+                            fillPath.addLine(to: pt)
+                        } else {
+                            path.addLine(to: pt)
+                            fillPath.addLine(to: pt)
+                        }
+                    }
+
+                    if wave.filled {
+                        fillPath.addLine(to: CGPoint(x: w - padX, y: midY))
+                        fillPath.closeSubpath()
+                        ctx.fill(fillPath, with: .color(p.accent.opacity(0.10)))
+                    }
+
+                    ctx.stroke(
+                        path,
+                        with: .color(p.accent.opacity(wave.opacity)),
+                        style: StrokeStyle(lineWidth: wave.width, lineCap: .round, lineJoin: .round)
+                    )
                 }
-                .font(p.metaFont(8))
-                .foregroundStyle(p.textMuted)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2.5)
-                .background(p.bgSidebar.opacity(0.85))
-                .overlay(Rectangle().fill(p.border).frame(height: 0.5), alignment: .top)
             }
         }
+        .frame(height: 48)
         .background(p.bgInput, in: RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous)
-                .strokeBorder(
-                    LinearGradient(
-                        colors: isInst
-                            ? [Color.black.opacity(tm.isDarkMode ? 0.78 : 0.28), Color.white.opacity(tm.isDarkMode ? 0.14 : 0.8)]
-                            : [p.border, p.border],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    lineWidth: isInst ? 1.2 : 0.7
-                )
+                .strokeBorder(p.border, lineWidth: 0.7)
         )
-        .clipShape(RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous))
     }
 }

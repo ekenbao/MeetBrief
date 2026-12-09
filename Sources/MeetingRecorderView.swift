@@ -49,7 +49,7 @@ struct MeetingRecorderView: View {
                             }
                         }
 
-                        LiveWaveformView(levels: recorder.audioLevels, isRecording: recorder.isRecording)
+                        LiveWaveformView(meter: recorder.meter, isRecording: recorder.isRecording)
 
                         HStack(spacing: 8) {
                             HStack(spacing: 2) {

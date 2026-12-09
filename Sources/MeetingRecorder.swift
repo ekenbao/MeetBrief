@@ -43,16 +43,22 @@ final class MeetingRecorder: NSObject, ObservableObject {
     @Published var liveHits: [LiveEnglishHit] = []
     @Published var pendingHits: [LiveEnglishHit] = []
     @Published var liveTranslatingCount: Int = 0
-    @Published var audioLevels: [CGFloat] = Array(repeating: 0.05, count: 64)
+    let meter = AudioMeterModel()
     @Published var lastRecordingURL: URL?
     @Published var lastRecordingSizeLabel: String?
     @Published var hasSavedCurrentSession: Bool = false
     @Published var errorMessage: String?
+    private var lastSessionWasSimulation: Bool = false
 
     var hasUnsavedSession: Bool {
-        if isRecording { return true }
-        if hasSavedCurrentSession { return false }
-        let hasAudio = lastRecordingURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        if isRecording { return !isSimulating }
+        if hasSavedCurrentSession || lastSessionWasSimulation { return false }
+        let hasAudio: Bool = {
+            guard elapsedSeconds > 0, let url = lastRecordingURL,
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let size = attrs[.size] as? Int64 else { return false }
+            return size > 8_192
+        }()
         let hasText = !fullTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return hasAudio || hasText
     }
@@ -108,20 +114,21 @@ final class MeetingRecorder: NSObject, ObservableObject {
     private var audioEngine: AVAudioEngine?
     private var scStream: SCStream?
     private var streamOutput: AudioStreamOutput?
+    private var streamDelegate: StreamErrorDelegate?
     private var captureQueue: DispatchQueue?
     private var audioFile: AVAudioFile?
     private var dualMixer: DualAudioMixer?
 
-    // Dual independent speech recognition channels (硬件级区分 [对方] vs [我])
-    private var remoteRecognizer: SFSpeechRecognizer?
-    private var remoteRecognitionRequest: SFSpeechAudioBufferRecognitionRequest?
-    private var remoteRecognitionTask: SFSpeechRecognitionTask?
-    private var remoteSilenceTask: Task<Void, Never>?
-
-    private var localRecognizer: SFSpeechRecognizer?
-    private var localRecognitionRequest: SFSpeechAudioBufferRecognitionRequest?
-    private var localRecognitionTask: SFSpeechRecognitionTask?
-    private var localSilenceTask: Task<Void, Never>?
+    // Single active speech recognition session (macOS assistantd 仅允许单路并发，否则报 #209)，通过声道能量自动切换 [对方] / [我]
+    private var activeRecognizer: SFSpeechRecognizer?
+    private var activeRecognitionRequest: SFSpeechAudioBufferRecognitionRequest?
+    private var activeRecognitionTask: SFSpeechRecognitionTask?
+    private var activeSilenceTask: Task<Void, Never>?
+    private var speechRestartTask: Task<Void, Never>?
+    private var activeSpeechRole: SpeakerRole = .remote
+    private var lastSpeakerSwitchAt: Date = .distantPast
+    private var speechErrorCount = 0
+    private let speechFeeder = SpeechAudioFeeder()
 
     private var shouldKeepTranscribing = false
     private var activeContextualStrings: [String] = []
@@ -163,7 +170,11 @@ final class MeetingRecorder: NSObject, ObservableObject {
         let loc = liveLocalText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !loc.isEmpty { parts.append("[\(SpeakerRole.local.rawValue)] \(loc)") }
         let seg = liveSegmentText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !seg.isEmpty && !seg.hasPrefix("正在从网络") && !seg.hasPrefix("网络音源：") {
+        if !seg.isEmpty
+            && !seg.hasPrefix("正在从网络")
+            && !seg.hasPrefix("网络音源：")
+            && !seg.hasPrefix("正在监听")
+            && !seg.hasPrefix("识别提示") {
             parts.append(seg)
         }
         return parts.joined(separator: "\n")
@@ -206,6 +217,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
         errorMessage = nil
         demoSourceTitle = ""
         hasSavedCurrentSession = false
+        lastSessionWasSimulation = true
         cachedSettings = settings
         cachedVocabSnapshot = vocabItems
         cachedMeetingContext = meetingContext
@@ -609,6 +621,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
         demoSourceTitle = ""
         lastRecordingSizeLabel = nil
         hasSavedCurrentSession = false
+        lastSessionWasSimulation = false
         cachedSettings = settings
         cachedVocabSnapshot = vocabItems
         cachedMeetingContext = meetingContext
@@ -637,20 +650,16 @@ final class MeetingRecorder: NSObject, ObservableObject {
         }
         activeContextualStrings = Array(merged)
         let locale = Locale(identifier: language.localeIdentifier)
-        remoteRecognizer = SFSpeechRecognizer(locale: locale)
-        localRecognizer = SFSpeechRecognizer(locale: locale)
+        activeRecognizer = SFSpeechRecognizer(locale: locale)
+        speechErrorCount = 0
+        lastSpeakerSwitchAt = Date()
 
         if speechAllowed {
             shouldKeepTranscribing = true
-            switch source {
-            case .both:
-                startSpeechSession(for: .remote)
-                if micGranted { startSpeechSession(for: .local) }
-            case .systemAudio:
-                startSpeechSession(for: .remote)
-            case .microphone:
-                startSpeechSession(for: .local)
-            }
+            let initialRole: SpeakerRole = (source == .microphone) ? .local : .remote
+            activeSpeechRole = initialRole
+            speechFeeder.setActiveRole(initialRole)
+            startSpeechSession(for: initialRole)
         } else {
             errorMessage = "未获得语音识别权限：仍会保留录音文件，但不会实时转文字。"
         }
@@ -679,6 +688,10 @@ final class MeetingRecorder: NSObject, ObservableObject {
             }
         } catch {
             stopRecording()
+            try? FileManager.default.removeItem(at: outURL)
+            lastRecordingURL = nil
+            lastRecordingSizeLabel = nil
+            elapsedSeconds = 0
             if source == .systemAudio || source == .both {
                 errorMessage = "系统音频录制未授权：点右侧「权限设置」开启 MeetBrief，重启应用后再试（也可先点「模拟测试」）。"
             } else {
@@ -698,7 +711,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
         demoPlayer?.stop()
         demoPlayer = nil
         demoSynthesizer.stopSpeaking(at: .immediate)
-        audioLevels = Array(repeating: 0.05, count: 64)
+        meter.reset()
         timer?.invalidate()
         timer = nil
         debounceTask?.cancel()
@@ -709,10 +722,10 @@ final class MeetingRecorder: NSObject, ObservableObject {
         liveFullTranslateTask = nil
         liveTranslationText = ""
         lastLiveTranslatedCount = 0
-        remoteSilenceTask?.cancel()
-        remoteSilenceTask = nil
-        localSilenceTask?.cancel()
-        localSilenceTask = nil
+        activeSilenceTask?.cancel()
+        activeSilenceTask = nil
+        speechRestartTask?.cancel()
+        speechRestartTask = nil
 
         let remChunk = liveRemoteText.trimmingCharacters(in: .whitespacesAndNewlines)
         if !remChunk.isEmpty {
@@ -732,15 +745,13 @@ final class MeetingRecorder: NSObject, ObservableObject {
         }
         liveSegmentText = ""
 
-        remoteRecognitionRequest?.endAudio()
-        remoteRecognitionTask?.cancel()
-        remoteRecognitionRequest = nil
-        remoteRecognitionTask = nil
-
-        localRecognitionRequest?.endAudio()
-        localRecognitionTask?.cancel()
-        localRecognitionRequest = nil
-        localRecognitionTask = nil
+        speechFeeder.setRequest(nil)
+        activeRecognitionRequest?.endAudio()
+        activeRecognitionTask?.cancel()
+        activeRecognitionRequest = nil
+        activeRecognitionTask = nil
+        speechErrorCount = 0
+        streamDelegate = nil
 
         audioEngine?.inputNode.removeTap(onBus: 0)
         audioEngine?.stop()
@@ -776,6 +787,10 @@ final class MeetingRecorder: NSObject, ObservableObject {
         transcriptText = ""
         fullTranslationText = ""
         hasSavedCurrentSession = false
+        lastSessionWasSimulation = false
+        lastRecordingURL = nil
+        lastRecordingSizeLabel = nil
+        elapsedSeconds = 0
         liveTranslationText = ""
         liveSegmentText = ""
         liveRemoteText = ""
@@ -1056,41 +1071,52 @@ final class MeetingRecorder: NSObject, ObservableObject {
     }
 
     private func startSpeechSession(for role: SpeakerRole) {
-        let recognizer = (role == .remote) ? remoteRecognizer : localRecognizer
-        guard let recognizer = recognizer, recognizer.isAvailable else { return }
-
-        if role == .remote {
-            remoteSilenceTask?.cancel()
-            remoteRecognitionTask?.cancel()
-            remoteRecognitionRequest?.endAudio()
-        } else {
-            localSilenceTask?.cancel()
-            localRecognitionTask?.cancel()
-            localRecognitionRequest?.endAudio()
+        guard let recognizer = activeRecognizer else {
+            errorMessage = "当前系统不支持「\(language.rawValue)」语音识别，请切换识别语言后重试。"
+            return
         }
+        guard recognizer.isAvailable else {
+            errorMessage = "「\(language.rawValue)」语音识别暂不可用：请确认已开启「系统设置 → 键盘 → 听写」并保持网络畅通，或切换识别语言重试。"
+            return
+        }
+
+        activeSilenceTask?.cancel()
+        speechRestartTask?.cancel()
+        speechFeeder.setRequest(nil)
+        activeRecognitionRequest?.endAudio()
+        activeRecognitionTask?.cancel()
+        activeRecognitionRequest = nil
+        activeRecognitionTask = nil
+
+        activeSpeechRole = role
+        speechFeeder.setActiveRole(role)
 
         let request = SFSpeechAudioBufferRecognitionRequest()
         request.shouldReportPartialResults = true
+        request.taskHint = .dictation
         request.contextualStrings = activeContextualStrings
         if #available(macOS 13.0, *) {
             request.addsPunctuation = true
         }
 
-        if role == .remote {
-            self.remoteRecognitionRequest = request
-        } else {
-            self.localRecognitionRequest = request
+        if self.transcriptText.isEmpty && self.liveRemoteText.isEmpty && self.liveLocalText.isEmpty {
+            self.liveSegmentText = "正在监听音频（\(self.language.rawValue)）..."
         }
+
+        self.activeRecognitionRequest = request
+        self.speechFeeder.setRequest(request)
 
         let task = recognizer.recognitionTask(with: request) { [weak self] result, error in
             Task { @MainActor in
                 guard let self = self else { return }
-                // 忽略已被新会话替换的旧回调
-                if role == .remote, self.remoteRecognitionRequest !== request { return }
-                if role == .local, self.localRecognitionRequest !== request { return }
+                guard self.activeRecognitionRequest === request else { return }
 
                 if let result = result {
+                    self.speechErrorCount = 0
                     let text = result.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !text.isEmpty && (self.liveSegmentText.hasPrefix("正在监听") || self.liveSegmentText.hasPrefix("识别提示")) {
+                        self.liveSegmentText = ""
+                    }
                     if result.isFinal {
                         self.commitChannel(role: role, text: text, restart: true)
                     } else if !text.isEmpty {
@@ -1101,26 +1127,64 @@ final class MeetingRecorder: NSObject, ObservableObject {
                         }
                         self.scheduleDebouncedEnglishScan(for: text, speaker: role.rawValue)
                         self.scheduleLiveFullTranslation(for: text, role: role)
-                        self.scheduleSilenceCommit(for: role)
+                        if text.count >= 120 {
+                            self.commitChannel(role: role, text: text, restart: true)
+                        } else {
+                            self.scheduleSilenceCommit(for: role)
+                        }
                     }
-                } else if error != nil {
+                } else if let err = error {
                     let pending = (role == .remote) ? self.liveRemoteText : self.liveLocalText
                     self.commitChannel(role: role, text: pending, restart: false)
-                    if self.shouldKeepTranscribing && self.isRecording {
-                        try? await Task.sleep(nanoseconds: 250_000_000)
-                        if self.shouldKeepTranscribing && self.isRecording {
-                            self.startSpeechSession(for: role)
+
+                    let nsErr = err as NSError
+                    // 1110 = 无语音超时，203 = 重试，216/301 = 主动取消，属正常会话轮转
+                    let isCancel = [216, 301].contains(nsErr.code)
+                    let isBenign = [203, 216, 301, 1110].contains(nsErr.code)
+                    if !isCancel && self.transcriptText.isEmpty && self.liveRemoteText.isEmpty && self.liveLocalText.isEmpty {
+                        self.liveSegmentText = "识别提示(\(role.rawValue) #\(nsErr.code))：\(nsErr.localizedDescription)"
+                    }
+                    if !isBenign {
+                        self.speechErrorCount += 1
+                        if self.speechErrorCount >= 2 {
+                            self.errorMessage = "语音识别中断（#\(nsErr.code) \(nsErr.localizedDescription)）：请确认「系统设置 → 键盘 → 听写」已开启，或尝试切换识别语言。"
                         }
+                    }
+
+                    if self.shouldKeepTranscribing && self.isRecording {
+                        let delayNs: UInt64 = isBenign ? 220_000_000 : 1_000_000_000
+                        self.scheduleSpeechRestart(for: self.activeSpeechRole, delayNs: delayNs)
                     }
                 }
             }
         }
 
-        if role == .remote {
-            self.remoteRecognitionTask = task
-        } else {
-            self.localRecognitionTask = task
+        self.activeRecognitionTask = task
+    }
+
+    private func scheduleSpeechRestart(for role: SpeakerRole, delayNs: UInt64 = 180_000_000) {
+        speechRestartTask?.cancel()
+        speechRestartTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delayNs)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard let self = self, self.shouldKeepTranscribing && self.isRecording else { return }
+                self.startSpeechSession(for: role)
+            }
         }
+    }
+
+    private func switchActiveSpeakerIfNeeded(to targetRole: SpeakerRole) {
+        guard source == .both, isRecording, shouldKeepTranscribing, targetRole != activeSpeechRole else { return }
+        let now = Date()
+        guard now.timeIntervalSince(lastSpeakerSwitchAt) >= 1.8 else { return }
+        lastSpeakerSwitchAt = now
+        let oldRole = activeSpeechRole
+        activeSpeechRole = targetRole
+        speechFeeder.setActiveRole(targetRole)
+        let pending = (oldRole == .remote) ? liveRemoteText : liveLocalText
+        commitChannel(role: oldRole, text: pending, restart: false)
+        scheduleSpeechRestart(for: targetRole, delayNs: 180_000_000)
     }
 
     private func scheduleSilenceCommit(for role: SpeakerRole) {
@@ -1134,23 +1198,16 @@ final class MeetingRecorder: NSObject, ObservableObject {
                 self.commitChannel(role: role, text: pending, restart: true)
             }
         }
-        if role == .remote {
-            remoteSilenceTask?.cancel()
-            remoteSilenceTask = task
-        } else {
-            localSilenceTask?.cancel()
-            localSilenceTask = task
-        }
+        activeSilenceTask?.cancel()
+        activeSilenceTask = task
     }
 
     private func commitChannel(role: SpeakerRole, text: String, restart: Bool) {
+        activeSilenceTask?.cancel()
+        activeSilenceTask = nil
         if role == .remote {
-            remoteSilenceTask?.cancel()
-            remoteSilenceTask = nil
             liveRemoteText = ""
         } else {
-            localSilenceTask?.cancel()
-            localSilenceTask = nil
             liveLocalText = ""
         }
 
@@ -1164,7 +1221,12 @@ final class MeetingRecorder: NSObject, ObservableObject {
         }
 
         if restart && shouldKeepTranscribing && isRecording {
-            startSpeechSession(for: role)
+            speechFeeder.setRequest(nil)
+            activeRecognitionRequest?.endAudio()
+            activeRecognitionTask?.cancel()
+            activeRecognitionRequest = nil
+            activeRecognitionTask = nil
+            scheduleSpeechRestart(for: activeSpeechRole, delayNs: 180_000_000)
         }
     }
 
@@ -1178,13 +1240,12 @@ final class MeetingRecorder: NSObject, ObservableObject {
         let file = try AVAudioFile(forWriting: outputURL, settings: format.settings)
         self.audioFile = file
 
-        inputNode.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, _ in
+        let feeder = speechFeeder
+        let meterRef = meter
+        inputNode.installTap(onBus: 0, bufferSize: 2048, format: format) { buffer, _ in
             try? file.write(from: buffer)
-            self?.localRecognitionRequest?.append(buffer)
-            let level = Self.computeNormalizedRMS(from: buffer)
-            Task { @MainActor [weak self] in
-                self?.pushAudioLevel(level)
-            }
+            feeder.append(buffer, for: .local)
+            meterRef.push(Self.computeNormalizedRMS(from: buffer))
         }
 
         engine.prepare()
@@ -1192,14 +1253,12 @@ final class MeetingRecorder: NSObject, ObservableObject {
         self.audioEngine = engine
     }
 
-    // MARK: - Dual Capture (独立双路识别 [对方]/[我] + 实时混音归档)
+    // MARK: - Dual Capture (单路识别自动切换 [对方]/[我] + 实时混音归档)
 
     private func startDualCapture(outputURL: URL, includeMic: Bool) async throws {
-        let mixer = try DualAudioMixer(outputURL: outputURL) { [weak self] mixedBuffer in
-            let level = Self.computeNormalizedRMS(from: mixedBuffer)
-            Task { @MainActor [weak self] in
-                self?.pushAudioLevel(level)
-            }
+        let meterRef = meter
+        let mixer = try DualAudioMixer(outputURL: outputURL) { mixedBuffer in
+            meterRef.push(Self.computeNormalizedRMS(from: mixedBuffer))
         }
         self.dualMixer = mixer
 
@@ -1218,14 +1277,28 @@ final class MeetingRecorder: NSObject, ObservableObject {
         config.height = 2
         config.minimumFrameInterval = CMTime(value: 1, timescale: 2)
 
-        let stream = SCStream(filter: filter, configuration: config, delegate: nil)
+        let delegate = StreamErrorDelegate { [weak self] err in
+            Task { @MainActor [weak self] in
+                guard let self = self, self.isRecording else { return }
+                self.errorMessage = "系统音频采集已停止：\(err.localizedDescription)"
+            }
+        }
+        self.streamDelegate = delegate
+
+        let stream = SCStream(filter: filter, configuration: config, delegate: delegate)
+        let feeder = speechFeeder
         let output = AudioStreamOutput(outputURL: nil) { [weak self] pcmBuffer in
-            // 仅送入 [对方] 识别通道，同时混入归档录音
-            self?.remoteRecognitionRequest?.append(pcmBuffer)
+            feeder.append(pcmBuffer, for: .remote)
+            if let dominant = feeder.dominantRoleIfChanged(buffer: pcmBuffer, role: .remote) {
+                Task { @MainActor [weak self] in
+                    self?.switchActiveSpeakerIfNeeded(to: dominant)
+                }
+            }
             mixer.ingestSystem(pcmBuffer)
         }
 
         let queue = DispatchQueue(label: "com.local.MeetBrief.audioCapture")
+        try? stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: queue)
         try stream.addStreamOutput(output, type: .audio, sampleHandlerQueue: queue)
         try await stream.startCapture()
 
@@ -1238,8 +1311,12 @@ final class MeetingRecorder: NSObject, ObservableObject {
             let inputNode = engine.inputNode
             let format = inputNode.outputFormat(forBus: 0)
             inputNode.installTap(onBus: 0, bufferSize: 2048, format: format) { [weak self] buffer, _ in
-                // 仅送入 [我] 识别通道，同时混入归档录音
-                self?.localRecognitionRequest?.append(buffer)
+                feeder.append(buffer, for: .local)
+                if let dominant = feeder.dominantRoleIfChanged(buffer: buffer, role: .local) {
+                    Task { @MainActor [weak self] in
+                        self?.switchActiveSpeakerIfNeeded(to: dominant)
+                    }
+                }
                 mixer.ingestMic(buffer)
             }
             engine.prepare()
@@ -1266,16 +1343,24 @@ final class MeetingRecorder: NSObject, ObservableObject {
         config.height = 2
         config.minimumFrameInterval = CMTime(value: 1, timescale: 2)
 
-        let stream = SCStream(filter: filter, configuration: config, delegate: nil)
-        let output = AudioStreamOutput(outputURL: outputURL) { [weak self] pcmBuffer in
-            self?.remoteRecognitionRequest?.append(pcmBuffer)
-            let level = Self.computeNormalizedRMS(from: pcmBuffer)
+        let delegate = StreamErrorDelegate { [weak self] err in
             Task { @MainActor [weak self] in
-                self?.pushAudioLevel(level)
+                guard let self = self, self.isRecording else { return }
+                self.errorMessage = "系统音频采集已停止：\(err.localizedDescription)"
             }
+        }
+        self.streamDelegate = delegate
+
+        let stream = SCStream(filter: filter, configuration: config, delegate: delegate)
+        let feeder = speechFeeder
+        let meterRef = meter
+        let output = AudioStreamOutput(outputURL: outputURL) { pcmBuffer in
+            feeder.append(pcmBuffer, for: .remote)
+            meterRef.push(Self.computeNormalizedRMS(from: pcmBuffer))
         }
 
         let queue = DispatchQueue(label: "com.local.MeetBrief.audioCapture")
+        try? stream.addStreamOutput(output, type: .screen, sampleHandlerQueue: queue)
         try stream.addStreamOutput(output, type: .audio, sampleHandlerQueue: queue)
         try await stream.startCapture()
 
@@ -1286,10 +1371,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
 
     private func pushAudioLevel(_ level: CGFloat) {
         guard isRecording else { return }
-        var next = audioLevels
-        if !next.isEmpty { next.removeFirst() }
-        next.append(level)
-        audioLevels = next
+        meter.push(level)
     }
 
     private nonisolated static func computeNormalizedRMS(from buffer: AVAudioPCMBuffer) -> CGFloat {
@@ -1464,5 +1546,146 @@ private final class AudioStreamOutput: NSObject, SCStreamOutput {
             try? audioFile?.write(from: pcmBuffer)
         }
         onBuffer(pcmBuffer)
+    }
+}
+
+private final class StreamErrorDelegate: NSObject, SCStreamDelegate {
+    private let onError: (Error) -> Void
+    init(onError: @escaping (Error) -> Void) { self.onError = onError }
+    func stream(_ stream: SCStream, didStopWithError error: Error) {
+        onError(error)
+    }
+}
+
+private final class SpeechAudioFeeder {
+    private let lock = NSLock()
+    private var request: SFSpeechAudioBufferRecognitionRequest?
+    private var activeRole: SpeakerRole = .remote
+    private var converter: AVAudioConverter?
+    private var cachedInputFormat: AVAudioFormat?
+    private var remoteRMS: Float = 0
+    private var localRMS: Float = 0
+
+    func setRequest(_ newRequest: SFSpeechAudioBufferRecognitionRequest?) {
+        lock.lock()
+        request = newRequest
+        lock.unlock()
+    }
+
+    func setActiveRole(_ role: SpeakerRole) {
+        lock.lock()
+        activeRole = role
+        lock.unlock()
+    }
+
+    func dominantRoleIfChanged(buffer: AVAudioPCMBuffer, role: SpeakerRole) -> SpeakerRole? {
+        let rms = Self.fastRMS(buffer)
+        lock.lock()
+        defer { lock.unlock() }
+        if role == .remote {
+            remoteRMS = remoteRMS * 0.6 + rms * 0.4
+        } else {
+            localRMS = localRMS * 0.6 + rms * 0.4
+        }
+        if activeRole == .remote && localRMS > 0.028 && localRMS > remoteRMS * 1.65 {
+            return .local
+        }
+        if activeRole == .local && remoteRMS > 0.020 && remoteRMS > localRMS * 1.65 {
+            return .remote
+        }
+        return nil
+    }
+
+    func append(_ buffer: AVAudioPCMBuffer, for role: SpeakerRole) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard role == activeRole, let req = request, buffer.frameLength > 0 else { return }
+        let targetFormat = req.nativeAudioFormat
+        let srcFormat = buffer.format
+
+        if srcFormat == targetFormat {
+            req.append(buffer)
+            return
+        }
+
+        if cachedInputFormat == nil || cachedInputFormat != srcFormat || converter == nil {
+            cachedInputFormat = srcFormat
+            converter = AVAudioConverter(from: srcFormat, to: targetFormat)
+        }
+        guard let conv = converter else {
+            req.append(buffer)
+            return
+        }
+
+        let ratio = targetFormat.sampleRate / max(1, srcFormat.sampleRate)
+        let outCapacity = AVAudioFrameCount(ceil(Double(buffer.frameLength) * ratio)) + 32
+        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else { return }
+
+        var provided = false
+        var convError: NSError?
+        conv.convert(to: outBuffer, error: &convError) { _, outStatus in
+            if provided {
+                outStatus.pointee = .noDataNow
+                return nil
+            }
+            provided = true
+            outStatus.pointee = .haveData
+            return buffer
+        }
+
+        if convError == nil && outBuffer.frameLength > 0 {
+            req.append(outBuffer)
+        }
+    }
+
+    private static func fastRMS(_ buffer: AVAudioPCMBuffer) -> Float {
+        guard let ch = buffer.floatChannelData?[0], buffer.frameLength > 0 else { return 0 }
+        let n = Int(buffer.frameLength)
+        let step = max(1, n / 64)
+        var sum: Float = 0
+        var count = 0
+        var i = 0
+        while i < n {
+            let v = ch[i]
+            sum += v * v
+            count += 1
+            i += step
+        }
+        return sqrt(sum / Float(max(1, count)))
+    }
+}
+
+final class AudioMeterModel: @unchecked Sendable {
+    private let lock = NSLock()
+    private var targetLevel: CGFloat = 0.05
+    private var visualLevel: CGFloat = 0.05
+
+    func push(_ raw: CGFloat) {
+        let clamped = max(0.04, min(1.0, raw))
+        lock.lock()
+        targetLevel = targetLevel * 0.45 + clamped * 0.55
+        lock.unlock()
+    }
+
+    func currentLevel() -> CGFloat {
+        lock.lock()
+        let v = targetLevel
+        lock.unlock()
+        return v
+    }
+
+    func nextVisualLevel() -> CGFloat {
+        lock.lock()
+        visualLevel += (targetLevel - visualLevel) * 0.16
+        let v = visualLevel
+        lock.unlock()
+        return v
+    }
+
+    func reset() {
+        lock.lock()
+        targetLevel = 0.05
+        visualLevel = 0.05
+        lock.unlock()
     }
 }

@@ -567,7 +567,7 @@ struct ContentView: View {
                             .foregroundStyle(recorder.isRecording ? p.accent : p.textMuted)
                     }
                     Spacer()
-                    VUMeterView(level: recorder.audioLevels.last ?? 0.05, isRecording: recorder.isRecording)
+                    VUMeterView(meter: recorder.meter, isRecording: recorder.isRecording)
                 }
                 .padding(.horizontal, 14)
                 .padding(.bottom, 12)
