@@ -136,8 +136,11 @@ func renderIcon(size: CGFloat) -> NSImage {
         )
     }
 
-    // Draw exact check-frame.svg geometry centered inside squircle
-    let glyphRect = cardRect.insetBy(dx: cardRect.width * 0.18, dy: cardRect.height * 0.17)
+    // Draw exact check-frame.svg geometry optically centered inside squircle
+    // Shift slightly downward (~4.6% of card height) to compensate for the heavy top frame vs. lower checkmark tip
+    let glyphRect = cardRect
+        .insetBy(dx: cardRect.width * 0.18, dy: cardRect.height * 0.17)
+        .offsetBy(dx: 0, dy: -cardRect.height * 0.046)
     let (framePath, checkPath) = makeCheckFramePaths(in: glyphRect, flippedToCG: true)
 
     // Pure Matte Black Frame (#121316)
