@@ -48,6 +48,10 @@ bash package.sh
 2. **麦克风**（采集你的发言）
 3. **语音识别**（本地实时转写）
 
+## 更新日志
+
+版本迭代记录与发布说明请查看 [CHANGELOG.md](./CHANGELOG.md)。
+
 ## License
 
 [MIT](./LICENSE)
