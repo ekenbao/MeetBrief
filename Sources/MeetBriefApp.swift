@@ -10,14 +10,19 @@ final class AppRuntime: ObservableObject {
     let vocabStore = VocabStore()
     let memoryStore = MemoryStore()
     let followUpStore = FollowUpStore()
+    let usageStore = APIUsageStore()
     let speech = SpeechHelper()
     let recorder = MeetingRecorder()
+    let hudController = FloatingHUDController()
+    let hotkeyManager = GlobalHotkeyManager()
 }
 
 @main
 struct MeetBriefApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @ObservedObject private var recorder = AppRuntime.shared.recorder
+    @ObservedObject private var hudController = AppRuntime.shared.hudController
+    @ObservedObject private var memoryStore = AppRuntime.shared.memoryStore
 
     var body: some Scene {
         WindowGroup("MeetBrief") {
@@ -33,7 +38,7 @@ struct MeetBriefApp: App {
                 Divider()
             }
 
-            Button("开始录音") {
+            Button("开始录音 (⌥⇧R)") {
                 let rt = AppRuntime.shared
                 rt.vm.selectedTab = .meeting
                 if !rt.recorder.isRecording {
@@ -46,10 +51,33 @@ struct MeetBriefApp: App {
             }
             .disabled(recorder.isRecording)
 
-            Button("停止录音") {
+            Button("停止录音 (⌥⇧R)") {
                 AppRuntime.shared.recorder.stopRecording()
             }
             .disabled(!recorder.isRecording)
+
+            Button("标记重点书签 (⌥⇧M)") {
+                AppRuntime.shared.recorder.addBookmark()
+            }
+            .disabled(!recorder.isRecording && recorder.fullTranscript.isEmpty)
+
+            Divider()
+
+            Button(hudController.isVisible ? "隐藏悬浮提词条 (⌥⇧H)" : "显示悬浮提词条 (⌥⇧H)") {
+                hudController.toggle()
+            }
+
+            if let latestProject = memoryStore.projects.first {
+                Button("打开最近纪要：\(latestProject.name)") {
+                    let rt = AppRuntime.shared
+                    rt.vm.selectedMemoryProjectID = latestProject.id
+                    rt.vm.selectedTab = .memory
+                    NSApp.activate(ignoringOtherApps: true)
+                    if let window = NSApp.windows.first(where: { $0.canBecomeMain }) {
+                        window.makeKeyAndOrderFront(nil)
+                    }
+                }
+            }
 
             Divider()
 
@@ -66,19 +94,32 @@ struct MeetBriefApp: App {
                 NSApp.terminate(nil)
             }
         } label: {
-            Image(nsImage: MenuBarIconRenderer.makeIcon(isRecording: recorder.isRecording))
+            HStack(spacing: 4) {
+                Image(nsImage: MenuBarIconRenderer.makeIcon(isRecording: recorder.isRecording))
+                if recorder.isRecording {
+                    Text(recorder.formattedDuration)
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                }
+            }
         }
     }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    @MainActor
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         if let iconURL = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
            let iconImage = NSImage(contentsOf: iconURL) {
             NSApp.applicationIconImage = iconImage
         }
+        AppRuntime.shared.hotkeyManager.registerAll()
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @MainActor
+    func applicationWillTerminate(_ notification: Notification) {
+        AppRuntime.shared.hotkeyManager.unregisterAll()
     }
 
     @MainActor

@@ -210,8 +210,14 @@ final class AppViewModel: ObservableObject {
         isSummarizingMeeting = true
         meetingSummaryError = nil
         let currentSettings = settings
-        let memContext = memoryStore.compactContextPrompt()
+        let selectedProjCtx = memoryStore.projectContextPrompt(
+            projectID: AppRuntime.shared.recorder.selectedProjectID,
+            followUpItems: followUpStore?.items ?? []
+        )
+        let baseMemContext = memoryStore.compactContextPrompt()
+        let memContext = selectedProjCtx.isEmpty ? baseMemContext : "\(selectedProjCtx)\n\n\(baseMemContext)"
         let recPath = recordingURL?.path ?? ""
+        let sessionBookmarks = AppRuntime.shared.recorder.bookmarks
         let forcedProject = targetProjectName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
 
         Task {
@@ -248,7 +254,8 @@ final class AppViewModel: ObservableObject {
                         updatesToSave,
                         sourceType: "会议",
                         recordingPath: recPath,
-                        fullMinutes: fullText
+                        fullMinutes: fullText,
+                        bookmarks: sessionBookmarks
                     )
                     let projName = names.first ?? (forcedProject.isEmpty ? "会议归档" : forcedProject)
                     let allActions = res.actionItems + updatesToSave.flatMap { $0.openItems }
@@ -1092,16 +1099,116 @@ struct SettingsSheet: View {
                         )
                     }
                 }
+
+                Section("悬浮提词条与全局快捷键") {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("置顶悬浮提词条")
+                                .font(.subheadline)
+                            Text("开会共享屏幕时悬浮显示最新 2 行译文与 3 句回复建议")
+                                .font(.caption)
+                                .foregroundStyle(p.textSecondary)
+                        }
+                        Spacer()
+                        Button(AppRuntime.shared.hudController.isVisible ? "隐藏浮窗" : "显示浮窗") {
+                            AppRuntime.shared.hudController.toggle()
+                        }
+                        .buttonStyle(IconChipButtonStyle(active: AppRuntime.shared.hudController.isVisible))
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("开始 / 停止录音").font(.caption).foregroundStyle(p.textSecondary)
+                            Spacer()
+                            Text("⌥ ⇧ R").font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        }
+                        HStack {
+                            Text("标记重点书签").font(.caption).foregroundStyle(p.textSecondary)
+                            Spacer()
+                            Text("⌥ ⇧ M").font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        }
+                        HStack {
+                            Text("显示 / 隐藏悬浮提词条").font(.caption).foregroundStyle(p.textSecondary)
+                            Spacer()
+                            Text("⌥ ⇧ H").font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        }
+                    }
+                }
+
+                Section("API 用量估算") {
+                    let usage = AppRuntime.shared.usageStore
+                    HStack {
+                        Text("累计调用 \(usage.totalCalls) 次 · 约 \(usage.totalEstimatedTokens) Tokens")
+                            .font(.caption)
+                            .foregroundStyle(p.textPrimary)
+                        Spacer()
+                        Button("清零") {
+                            usage.reset()
+                            vm.showToast("已清零用量统计")
+                        }
+                        .buttonStyle(IconChipButtonStyle())
+                        .disabled(usage.totalCalls == 0)
+                    }
+                    if !usage.sortedRecords.isEmpty {
+                        ForEach(usage.sortedRecords) { rec in
+                            HStack {
+                                Text(rec.providerRaw)
+                                    .font(.caption)
+                                    .foregroundStyle(p.textSecondary)
+                                Spacer()
+                                Text("\(rec.callCount) 次 · 约 \(rec.totalTokens) tok")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(p.textMuted)
+                            }
+                        }
+                    }
+                }
+
+                Section("数据备份与迁移") {
+                    HStack(spacing: 8) {
+                        Button("导出 JSON 备份") {
+                            if let msg = AppBackupManager.exportBackup(
+                                memoryStore: AppRuntime.shared.memoryStore,
+                                vocabStore: AppRuntime.shared.vocabStore,
+                                followUpStore: AppRuntime.shared.followUpStore
+                            ) {
+                                vm.showToast(msg)
+                            }
+                        }
+                        .buttonStyle(IconChipButtonStyle())
+
+                        Button("导入 JSON 备份") {
+                            if let msg = AppBackupManager.importBackup(
+                                memoryStore: AppRuntime.shared.memoryStore,
+                                vocabStore: AppRuntime.shared.vocabStore,
+                                followUpStore: AppRuntime.shared.followUpStore
+                            ) {
+                                vm.showToast(msg)
+                            }
+                        }
+                        .buttonStyle(IconChipButtonStyle())
+
+                        Spacer()
+                    }
+                    Text("包含全部项目记忆、术语表、个人词库与待办事项。")
+                        .font(.caption)
+                        .foregroundStyle(p.textMuted)
+                }
             }
             .formStyle(.grouped)
             .scrollContentBackground(.hidden)
 
-            Text("Key 仅保存在本机，直连服务商。")
-                .font(.caption)
-                .foregroundStyle(p.textMuted)
+            HStack(spacing: 6) {
+                Image(systemName: "lock.shield.fill")
+                    .font(.caption)
+                    .foregroundStyle(p.accent)
+                Text("API Key 已加密存储至 macOS 钥匙串，仅直连所选服务商。")
+                    .font(.caption)
+                    .foregroundStyle(p.textMuted)
+            }
         }
         .padding(20)
-        .frame(width: 480, height: 520)
+        .frame(width: 500, height: 640)
         .background(p.bgCanvas)
     }
 }

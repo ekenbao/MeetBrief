@@ -5,6 +5,7 @@ enum AIServiceError: LocalizedError {
     case httpError(Int, String)
     case invalidResponse
     case decodingFailed(String)
+    case custom(String)
 
     var errorDescription: String? {
         switch self {
@@ -17,6 +18,8 @@ enum AIServiceError: LocalizedError {
             return "模型没有返回有效内容。"
         case .decodingFailed(let detail):
             return "解析模型输出失败：\(detail)"
+        case .custom(let msg):
+            return msg
         }
     }
 }
@@ -132,7 +135,7 @@ struct AIService {
         }
     }
 
-    static func translateTranscriptChunk(_ text: String, settings: AISettings) async throws -> String {
+    static func translateTranscriptChunk(_ text: String, projectContext: String = "", settings: AISettings) async throws -> String {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return "" }
 
@@ -141,16 +144,18 @@ struct AIService {
             return demoTranslateTranscriptChunk(cleaned)
         }
 
+        let contextBlock = projectContext.isEmpty ? "" : "\n【项目术语与背景（请按此准确理解专有名词与缩写）】：\n\(projectContext)\n"
+
         let prompt = """
         你是一名实时会议同声传译助手。请把以下会议转写内容（可能是纯英文、香港粤语或粤英夹杂）翻译成【100% 纯简体中文】。
         严格要求：
-        1. 若原文包含 [对方] 或 [我] 角色前缀，必须原样保留并保持换行一一对应。
+        1. 若原文包含 [MM:SS] 时间戳或 [对方] / [我] 角色前缀，必须原样保留并保持换行一一对应。
         2. 必须把所有英文单词、英文短语、职场缩写（例如 quick sync、align、handoff、EOD、COB、UAT、QA、API、regression、above the fold、fallback、token、scope、sign off、revert、loading state、empty state、edge case、blocker、prototype 等）以及粤语口语词全部意译成自然通顺的简体中文，译文中禁止夹杂英文词汇。
         3. 严格只返回合法 JSON（不要 Markdown 代码块）：
         {
           "translation": "纯简体中文译文"
         }
-
+        \(contextBlock)
         待翻译转写内容：
         \(cleaned)
         """
@@ -601,13 +606,184 @@ struct AIService {
     }
 
     private static func callLLM(prompt: String, settings: AISettings) async throws -> String {
+        let output: String
         switch settings.provider {
         case .mimo:
-            return try await callMiMo(prompt: prompt, settings: settings)
+            output = try await callMiMo(prompt: prompt, settings: settings)
         case .gemini:
-            return try await callGemini(prompt: prompt, settings: settings)
+            output = try await callGemini(prompt: prompt, settings: settings)
         case .openAICompatible:
-            return try await callOpenAICompatible(prompt: prompt, settings: settings)
+            output = try await callOpenAICompatible(prompt: prompt, settings: settings)
+        }
+        await MainActor.run {
+            AppRuntime.shared.usageStore.record(
+                provider: settings.provider,
+                promptChars: prompt.count,
+                responseChars: output.count
+            )
+        }
+        return output
+    }
+
+    // MARK: - High-Accuracy Audio Re-transcription (Gemini Native Audio / Local Whisper CLI)
+
+    static func transcribeAudioHighAccuracy(
+        fileURL: URL,
+        languageHint: String = "香港粤语与英语混合",
+        projectContext: String = "",
+        settings: AISettings
+    ) async throws -> String {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            throw AIServiceError.custom("找不到录音文件：\(fileURL.lastPathComponent)")
+        }
+
+        // Path A: Gemini native multimodal audio understanding
+        if settings.provider == .gemini && settings.isConfigured {
+            return try await transcribeAudioWithGemini(
+                fileURL: fileURL,
+                languageHint: languageHint,
+                projectContext: projectContext,
+                settings: settings
+            )
+        }
+
+        // Path B: Optional local whisper-cli / whisper binary
+        if let localWhisper = findLocalWhisperBinary() {
+            return try await transcribeAudioWithLocalWhisper(binaryPath: localWhisper, fileURL: fileURL)
+        }
+
+        throw AIServiceError.custom("高精度重转写需要配置 Gemini API Key（支持原生音频理解），或在本机安装 whisper-cli / whisper。")
+    }
+
+    private static func transcribeAudioWithGemini(
+        fileURL: URL,
+        languageHint: String,
+        projectContext: String,
+        settings: AISettings
+    ) async throws -> String {
+        let audioData = try Data(contentsOf: fileURL)
+        let maxInlineBytes = 18 * 1024 * 1024
+        guard audioData.count <= maxInlineBytes else {
+            throw AIServiceError.custom("音频文件超过 18 MB，请先转为 .m4a 或截取片段后再使用 Gemini 高精度重转写。")
+        }
+
+        let ext = fileURL.pathExtension.lowercased()
+        let mimeType: String
+        switch ext {
+        case "m4a", "mp4", "aac": mimeType = "audio/mp4"
+        case "mp3": mimeType = "audio/mpeg"
+        case "wav": mimeType = "audio/wav"
+        default: mimeType = "audio/mp4"
+        }
+
+        let model = settings.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "gemini-2.5-flash"
+            : settings.model.trimmingCharacters(in: .whitespacesAndNewlines)
+        let apiKey = settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: "https://generativelanguage.googleapis.com/v1beta/models/\(model):generateContent?key=\(apiKey)") else {
+            throw AIServiceError.invalidURL
+        }
+
+        let contextBlock = projectContext.isEmpty ? "" : "\n【项目专有术语与背景（请据此精确还原英文缩写与专有名词）】：\n\(projectContext)\n"
+        let prompt = """
+        你是一名精准的多语种会议速记员（擅长\(languageHint)）。请逐句高精度转写这段会议录音。
+        要求：
+        1. 每行使用 `[MM:SS] [说话人] 内容` 格式（例如 `[00:12] [对方] ...` 或 `[00:25] [我] ...`，如无法区分则用 `[发言]`）。
+        2. 准确保留所有英文专业词、缩写与数字，不要把英文听写成中文谐音字。
+        3. 粤语口语可忠实转写，确保语义连贯、断句清晰。
+        4. 只输出纯文本转写稿，不要 Markdown 代码块或额外解释。
+        \(contextBlock)
+        """
+
+        let payload: [String: Any] = [
+            "contents": [
+                [
+                    "parts": [
+                        ["text": prompt],
+                        [
+                            "inline_data": [
+                                "mime_type": mimeType,
+                                "data": audioData.base64EncodedString()
+                            ]
+                        ]
+                    ]
+                ]
+            ],
+            "generationConfig": [
+                "temperature": 0.1
+            ]
+        ]
+
+        var request = URLRequest(url: url)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.timeoutInterval = 120
+        request.httpBody = try JSONSerialization.data(withJSONObject: payload)
+
+        let (data, response) = try await URLSession.shared.data(for: request)
+        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+            let body = String(data: data, encoding: .utf8) ?? ""
+            throw AIServiceError.httpError(http.statusCode, body)
+        }
+
+        guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let candidates = json["candidates"] as? [[String: Any]],
+              let first = candidates.first,
+              let content = first["content"] as? [String: Any],
+              let parts = content["parts"] as? [[String: Any]],
+              let text = parts.first?["text"] as? String else {
+            throw AIServiceError.invalidResponse
+        }
+
+        let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        await MainActor.run {
+            AppRuntime.shared.usageStore.record(
+                provider: .gemini,
+                promptChars: prompt.count + (audioData.count / 120),
+                responseChars: cleaned.count
+            )
+        }
+        return cleaned
+    }
+
+    private static func findLocalWhisperBinary() -> String? {
+        let candidates = [
+            "/opt/homebrew/bin/whisper-cli",
+            "/usr/local/bin/whisper-cli",
+            "/opt/homebrew/bin/whisper",
+            "/usr/local/bin/whisper"
+        ]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
+    }
+
+    private static func transcribeAudioWithLocalWhisper(binaryPath: String, fileURL: URL) async throws -> String {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: binaryPath)
+                let tmpDir = FileManager.default.temporaryDirectory
+                if binaryPath.hasSuffix("whisper-cli") {
+                    proc.arguments = ["-f", fileURL.path, "--no-timestamps"]
+                } else {
+                    proc.arguments = [fileURL.path, "--output_format", "txt", "--output_dir", tmpDir.path]
+                }
+                let pipe = Pipe()
+                proc.standardOutput = pipe
+                proc.standardError = pipe
+                do {
+                    try proc.run()
+                    proc.waitUntilExit()
+                    let outData = pipe.fileHandleForReading.readDataToEndOfFile()
+                    let outText = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    if proc.terminationStatus == 0 && !outText.isEmpty {
+                        continuation.resume(returning: outText)
+                    } else {
+                        continuation.resume(throwing: AIServiceError.custom("本地 Whisper 执行失败：\(String(outText.prefix(200)))"))
+                    }
+                } catch {
+                    continuation.resume(throwing: AIServiceError.custom("无法启动本地 Whisper：\(error.localizedDescription)"))
+                }
+            }
         }
     }
 

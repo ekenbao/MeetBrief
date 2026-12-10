@@ -99,6 +99,54 @@ final class MeetingRecorder: NSObject, ObservableObject {
     @Published var isRefreshingAutoReplies: Bool = false
     @Published var hoveredEnglishTerm: String? = nil
 
+    // v1.2: Project binding, bookmarks, M4A compression, audio import & high-accuracy re-transcription
+    @Published var selectedProjectID: UUID? = nil
+    @Published var bookmarks: [MeetingBookmark] = []
+    @Published var isCompressingAudio: Bool = false
+    @Published var isImportingAudio: Bool = false
+    @Published var isRetranscribing: Bool = false
+    @Published var statusNote: String? = nil
+
+    var latestTwoDisplayLines: [String] {
+        let translated = (fullTranslationText + (liveTranslationText.isEmpty ? "" : "\n" + liveTranslationText))
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !translated.isEmpty {
+            return Array(translated.suffix(2))
+        }
+        let raw = fullTranscript
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return Array(raw.suffix(2))
+    }
+
+    func addBookmark(label: String = "") {
+        let snippetSource = !liveRemoteText.isEmpty ? liveRemoteText
+            : (!liveLocalText.isEmpty ? liveLocalText : (transcriptText.components(separatedBy: .newlines).last ?? ""))
+        let cleanedSnippet = String(snippetSource.trimmingCharacters(in: .whitespacesAndNewlines).prefix(68))
+        let bm = MeetingBookmark(
+            timestamp: TimeInterval(elapsedSeconds),
+            label: label.isEmpty ? "重点 #\(bookmarks.count + 1)" : label,
+            snippet: cleanedSnippet
+        )
+        bookmarks.append(bm)
+        statusNote = "已标记重点 [\(bm.formattedTime)]"
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            await MainActor.run {
+                if self?.statusNote == "已标记重点 [\(bm.formattedTime)]" {
+                    self?.statusNote = nil
+                }
+            }
+        }
+    }
+
+    func removeBookmark(id: UUID) {
+        bookmarks.removeAll { $0.id == id }
+    }
+
     private var timer: Timer?
     private var debounceTask: Task<Void, Never>?
     private var autoReplyTask: Task<Void, Never>?
@@ -137,6 +185,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
     private var seenEnglishPhrases: Set<String> = []
     private var lastAutoReplyLength: Int = 0
     private var cachedMeetingContext: String = ""
+    private var cachedProjectContext: String = ""
     private var cachedSettings: AISettings = AISettings.load()
     private var cachedVocabSnapshot: [VocabItem] = []
 
@@ -618,13 +667,20 @@ final class MeetingRecorder: NSObject, ObservableObject {
 
     func startRecording(vocabItems: [VocabItem], settings: AISettings, meetingContext: String = "") async {
         errorMessage = nil
+        statusNote = nil
         demoSourceTitle = ""
         lastRecordingSizeLabel = nil
         hasSavedCurrentSession = false
         lastSessionWasSimulation = false
+        bookmarks.removeAll()
         cachedSettings = settings
         cachedVocabSnapshot = vocabItems
-        cachedMeetingContext = meetingContext
+        let projectCtx = AppRuntime.shared.memoryStore.projectContextPrompt(
+            projectID: selectedProjectID,
+            followUpItems: AppRuntime.shared.followUpStore.items
+        )
+        cachedProjectContext = projectCtx
+        cachedMeetingContext = [projectCtx, meetingContext].filter { !$0.isEmpty }.joined(separator: "\n")
         seenEnglishPhrases.removeAll()
         lastAutoReplyLength = 0
         liveSegmentText = ""
@@ -647,6 +703,12 @@ final class MeetingRecorder: NSObject, ObservableObject {
         var merged = Set(Self.baseHKTechHints)
         for item in vocabItems where item.term.count <= 32 {
             merged.insert(item.term)
+        }
+        if let pid = selectedProjectID,
+           let proj = AppRuntime.shared.memoryStore.projects.first(where: { $0.id == pid }) {
+            for g in proj.glossary where g.term.count <= 40 {
+                merged.insert(g.term)
+            }
         }
         activeContextualStrings = Array(merged)
         let locale = Locale(identifier: language.localeIdentifier)
@@ -764,6 +826,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
         if let stream = scStream {
             let outputRef = streamOutput
             let qRef = captureQueue
+            let recordedURL = lastRecordingURL
             Task {
                 try? await stream.stopCapture()
                 qRef?.sync {
@@ -772,6 +835,9 @@ final class MeetingRecorder: NSObject, ObservableObject {
                 mixerRef?.close()
                 await MainActor.run {
                     self.refreshSavedFileSize()
+                    if let wavURL = recordedURL {
+                        self.compressWavToM4AIfNeeded(wavURL: wavURL)
+                    }
                 }
             }
             scStream = nil
@@ -780,6 +846,201 @@ final class MeetingRecorder: NSObject, ObservableObject {
         } else {
             mixerRef?.close()
             refreshSavedFileSize()
+            if let wavURL = lastRecordingURL {
+                compressWavToM4AIfNeeded(wavURL: wavURL)
+            }
+        }
+    }
+
+    /// 录音结束后后台无损/高质量转为 .m4a，大幅减小磁盘占用并自动同步已归档路径
+    private func compressWavToM4AIfNeeded(wavURL: URL) {
+        guard wavURL.pathExtension.lowercased() == "wav",
+              FileManager.default.fileExists(atPath: wavURL.path),
+              let attrs = try? FileManager.default.attributesOfItem(atPath: wavURL.path),
+              let size = attrs[.size] as? Int64, size > 8_192 else {
+            return
+        }
+        let m4aURL = wavURL.deletingPathExtension().appendingPathExtension("m4a")
+        isCompressingAudio = true
+        let asset = AVURLAsset(url: wavURL)
+        guard let exporter = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetAppleM4A) else {
+            isCompressingAudio = false
+            return
+        }
+        exporter.outputURL = m4aURL
+        exporter.outputFileType = .m4a
+        exporter.shouldOptimizeForNetworkUse = true
+        exporter.exportAsynchronously { [weak self] in
+            let completed = (exporter.status == .completed)
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.isCompressingAudio = false
+                if completed,
+                   FileManager.default.fileExists(atPath: m4aURL.path) {
+                    try? FileManager.default.removeItem(at: wavURL)
+                    if self.lastRecordingURL == wavURL {
+                        self.lastRecordingURL = m4aURL
+                        self.refreshSavedFileSize()
+                    }
+                    AppRuntime.shared.memoryStore.updateRecordingPath(from: wavURL.path, to: m4aURL.path)
+                    self.statusNote = "录音已自动压缩为 .m4a"
+                    Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 2_500_000_000)
+                        await MainActor.run {
+                            if self?.statusNote == "录音已自动压缩为 .m4a" { self?.statusNote = nil }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 导入本地音频文件（.m4a / .wav / .mp3 / .caf）进行离线或高精度转写
+    func importLocalAudioFile(url: URL, vocabItems: [VocabItem], settings: AISettings) {
+        if isRecording { stopRecording() }
+        errorMessage = nil
+        isImportingAudio = true
+        statusNote = "正在导入并转写 \(url.lastPathComponent)..."
+        cachedSettings = settings
+        cachedVocabSnapshot = vocabItems
+        let projectCtx = AppRuntime.shared.memoryStore.projectContextPrompt(
+            projectID: selectedProjectID,
+            followUpItems: AppRuntime.shared.followUpStore.items
+        )
+        cachedProjectContext = projectCtx
+        cachedMeetingContext = projectCtx
+        hasSavedCurrentSession = false
+        lastSessionWasSimulation = false
+        bookmarks.removeAll()
+        seenEnglishPhrases.removeAll()
+
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyyMMdd_HHmmss"
+        let ext = url.pathExtension.isEmpty ? "m4a" : url.pathExtension
+        let destURL = recordingsDirectoryURL.appendingPathComponent("Imported_\(fmt.string(from: Date())).\(ext)")
+
+        Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                if FileManager.default.fileExists(atPath: destURL.path) {
+                    try FileManager.default.removeItem(at: destURL)
+                }
+                try FileManager.default.copyItem(at: url, to: destURL)
+                await MainActor.run {
+                    self.lastRecordingURL = destURL
+                    self.refreshSavedFileSize()
+                    self.demoSourceTitle = "导入音频 · \(url.lastPathComponent)"
+                }
+
+                // 优先使用 Gemini 原生音频理解（若已配置 Gemini Key），否则使用系统原生 SFSpeechURLRecognitionRequest
+                let transcribed: String
+                if settings.provider == .gemini && settings.isConfigured {
+                    transcribed = try await AIService.transcribeAudioHighAccuracy(
+                        fileURL: destURL,
+                        languageHint: self.language.rawValue,
+                        projectContext: projectCtx,
+                        settings: settings
+                    )
+                } else {
+                    transcribed = try await self.transcribeFileWithAppleSpeech(fileURL: destURL)
+                }
+
+                await MainActor.run {
+                    self.transcriptText = transcribed
+                    self.fullTranslationText = ""
+                    self.liveSegmentText = ""
+                    self.isImportingAudio = false
+                    self.statusNote = "导入音频转写完成"
+                    if self.liveTranslateEnabled {
+                        self.scanAndTranslateEnglish(in: transcribed, speaker: "音频")
+                    }
+                    if self.liveFullTranslateEnabled {
+                        self.retranslateFullTranscript(settings: settings)
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.isImportingAudio = false
+                    self.statusNote = nil
+                    self.errorMessage = "导入转写失败：\(error.localizedDescription)"
+                }
+            }
+        }
+    }
+
+    private func transcribeFileWithAppleSpeech(fileURL: URL) async throws -> String {
+        let allowed = await requestSpeechPermission()
+        guard allowed else {
+            throw AIServiceError.custom("未获得语音识别权限，请在「系统设置 → 隐私与安全性 → 语音识别」勾选 MeetBrief。")
+        }
+        guard let recognizer = SFSpeechRecognizer(locale: Locale(identifier: language.localeIdentifier)),
+              recognizer.isAvailable else {
+            throw AIServiceError.custom("当前系统不支持「\(language.rawValue)」离线文件转写，请切换识别语言或配置 Gemini Key。")
+        }
+        let req = SFSpeechURLRecognitionRequest(url: fileURL)
+        req.shouldReportPartialResults = false
+        if #available(macOS 13.0, *) { req.addsPunctuation = true }
+        return try await withCheckedThrowingContinuation { continuation in
+            var resumed = false
+            recognizer.recognitionTask(with: req) { result, error in
+                guard !resumed else { return }
+                if let err = error {
+                    resumed = true
+                    continuation.resume(throwing: err)
+                } else if let res = result, res.isFinal {
+                    resumed = true
+                    continuation.resume(returning: res.bestTranscription.formattedString.trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+            }
+        }
+    }
+
+    /// 会后高精度音频重转写（Gemini 原生音频 / 本地 Whisper CLI）
+    func retranscribeLastRecordingHighAccuracy(settings: AISettings) {
+        guard let url = lastRecordingURL, FileManager.default.fileExists(atPath: url.path) else {
+            errorMessage = "当前没有可重转写的录音文件。"
+            return
+        }
+        errorMessage = nil
+        isRetranscribing = true
+        statusNote = "正在高精度重转写音频..."
+        cachedSettings = settings
+        let projectCtx = AppRuntime.shared.memoryStore.projectContextPrompt(
+            projectID: selectedProjectID,
+            followUpItems: AppRuntime.shared.followUpStore.items
+        )
+        cachedProjectContext = projectCtx
+
+        Task { [weak self] in
+            guard let self = self else { return }
+            do {
+                let text = try await AIService.transcribeAudioHighAccuracy(
+                    fileURL: url,
+                    languageHint: self.language.rawValue,
+                    projectContext: projectCtx,
+                    settings: settings
+                )
+                await MainActor.run {
+                    self.transcriptText = text
+                    self.fullTranslationText = ""
+                    self.isRetranscribing = false
+                    self.statusNote = "高精度重转写完成"
+                    if self.liveTranslateEnabled {
+                        self.scanAndTranslateEnglish(in: text, speaker: "高精度")
+                    }
+                    if self.liveFullTranslateEnabled {
+                        self.retranslateFullTranscript(settings: settings)
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.isRetranscribing = false
+                    self.statusNote = nil
+                    self.errorMessage = error.localizedDescription
+                }
+            }
         }
     }
 
@@ -791,6 +1052,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
         lastRecordingURL = nil
         lastRecordingSizeLabel = nil
         elapsedSeconds = 0
+        bookmarks.removeAll()
+        statusNote = nil
         liveTranslationText = ""
         liveSegmentText = ""
         liveRemoteText = ""
@@ -811,12 +1074,17 @@ final class MeetingRecorder: NSObject, ObservableObject {
         let sourceText = fullTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !sourceText.isEmpty else { return }
         cachedSettings = settings
+        let projCtx = AppRuntime.shared.memoryStore.projectContextPrompt(
+            projectID: selectedProjectID,
+            followUpItems: AppRuntime.shared.followUpStore.items
+        )
+        cachedProjectContext = projCtx
         liveFullTranslateTask?.cancel()
         liveTranslationText = ""
         isTranslatingFull = true
         Task { [weak self] in
             do {
-                let translated = try await AIService.translateTranscriptChunk(sourceText, settings: settings)
+                let translated = try await AIService.translateTranscriptChunk(sourceText, projectContext: projCtx, settings: settings)
                 await MainActor.run {
                     guard let self = self else { return }
                     if !translated.isEmpty {
@@ -835,7 +1103,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
     private func appendTranscriptLine(role: SpeakerRole, text: String) {
         let cleaned = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
-        let line = "[\(role.rawValue)] \(cleaned)"
+        let stamp = formattedDuration
+        let line = "[\(stamp)] [\(role.rawValue)] \(cleaned)"
         transcriptText = transcriptText.isEmpty ? line : (transcriptText + "\n" + line)
         translateCommittedLine(line)
     }
@@ -843,10 +1112,11 @@ final class MeetingRecorder: NSObject, ObservableObject {
     private func translateCommittedLine(_ line: String) {
         guard liveFullTranslateEnabled else { return }
         let currentSettings = cachedSettings
+        let projCtx = cachedProjectContext
         isTranslatingFull = true
         Task { [weak self] in
             do {
-                let translated = try await AIService.translateTranscriptChunk(line, settings: currentSettings)
+                let translated = try await AIService.translateTranscriptChunk(line, projectContext: projCtx, settings: currentSettings)
                 await MainActor.run {
                     guard let self = self else { return }
                     if !translated.isEmpty {
@@ -874,14 +1144,14 @@ final class MeetingRecorder: NSObject, ObservableObject {
             try? await Task.sleep(nanoseconds: 2_200_000_000)
             guard !Task.isCancelled else { return }
             guard let self = self else { return }
-            let currentSettings = await MainActor.run { () -> AISettings in
+            let (currentSettings, projCtx) = await MainActor.run { () -> (AISettings, String) in
                 self.lastLiveTranslatedCount = trimmed.count
                 self.isTranslatingFull = true
-                return self.cachedSettings
+                return (self.cachedSettings, self.cachedProjectContext)
             }
             let tagged = "[\(role.rawValue)] \(trimmed)"
             do {
-                let translated = try await AIService.translateTranscriptChunk(tagged, settings: currentSettings)
+                let translated = try await AIService.translateTranscriptChunk(tagged, projectContext: projCtx, settings: currentSettings)
                 await MainActor.run {
                     if !Task.isCancelled && !translated.isEmpty {
                         self.liveTranslationText = translated

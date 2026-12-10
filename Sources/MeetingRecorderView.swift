@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct MeetingRecorderView: View {
     @EnvironmentObject var tm: ThemeManager
@@ -9,6 +10,7 @@ struct MeetingRecorderView: View {
     @ObservedObject var memoryStore: MemoryStore
     @ObservedObject var followUpStore: FollowUpStore
     @ObservedObject var speech: SpeechHelper
+    @ObservedObject private var hudController = AppRuntime.shared.hudController
     @StateObject private var viewUI = MeetingRecorderUIState()
 
     var body: some View {
@@ -34,6 +36,15 @@ struct MeetingRecorderView: View {
                                     .padding(.vertical, 2)
                                     .background(p.bgInput, in: Capsule())
                             }
+                            if let note = recorder.statusNote {
+                                Text(note)
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(p.accent)
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(p.accent.opacity(0.14), in: Capsule())
+                            }
                             Spacer()
                             if recorder.isRecording {
                                 HStack(spacing: 5) {
@@ -41,6 +52,13 @@ struct MeetingRecorderView: View {
                                     Text(recorder.formattedDuration)
                                         .font(p.metaFont(11.5))
                                         .foregroundStyle(p.rose)
+                                }
+                            } else if recorder.isImportingAudio || recorder.isRetranscribing || recorder.isCompressingAudio {
+                                HStack(spacing: 5) {
+                                    ProgressView().controlSize(.mini)
+                                    Text(recorder.isRetranscribing ? "高精度重转写中" : (recorder.isImportingAudio ? "导入转写中" : "压缩 .m4a 中"))
+                                        .font(p.metaFont(10))
+                                        .foregroundStyle(p.accent)
                                 }
                             } else {
                                 Text("STANDBY")
@@ -107,6 +125,110 @@ struct MeetingRecorderView: View {
                                 )
                             }
                             .buttonStyle(TactileButtonStyle(prominent: true, tint: recorder.isRecording ? p.rose : p.accent))
+                        }
+
+                        // v1.2 快捷工具栏：关联项目（注入术语）+ 标重点 + 悬浮提词条 + 导入本地音频
+                        HStack(spacing: 6) {
+                            HStack(spacing: 4) {
+                                Image(systemName: "folder.badge.gearshape")
+                                    .font(.system(size: 10.5))
+                                    .foregroundStyle(p.textMuted)
+                                Picker("", selection: $recorder.selectedProjectID) {
+                                    Text("关联项目：自动").tag(UUID?.none)
+                                    ForEach(memoryStore.projects) { proj in
+                                        let gCount = proj.glossary.count
+                                        Text(gCount > 0 ? "\(proj.name)（\(gCount)术语）" : proj.name)
+                                            .tag(UUID?.some(proj.id))
+                                    }
+                                }
+                                .labelsHidden()
+                                .pickerStyle(.menu)
+                                .frame(maxWidth: 165)
+                                .onChange(of: recorder.selectedProjectID) { _, newID in
+                                    if let id = newID,
+                                       let proj = memoryStore.projects.first(where: { $0.id == id }) {
+                                        viewUI.archiveProjectSelection = proj.name
+                                    }
+                                }
+                            }
+
+                            Spacer()
+
+                            Button {
+                                recorder.addBookmark()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "bookmark.fill")
+                                        .font(.system(size: 10))
+                                    Text(recorder.bookmarks.isEmpty ? "标重点" : "重点 \(recorder.bookmarks.count)")
+                                }
+                            }
+                            .buttonStyle(IconChipButtonStyle(active: !recorder.bookmarks.isEmpty))
+                            .disabled(!recorder.isRecording && recorder.fullTranscript.isEmpty)
+                            .help("标记当前时间点为重点书签 (快捷键 ⌥⇧M)")
+
+                            Button {
+                                hudController.toggle()
+                            } label: {
+                                HStack(spacing: 3) {
+                                    Image(systemName: "rectangle.on.rectangle.angled")
+                                        .font(.system(size: 10))
+                                    Text("悬浮提词")
+                                }
+                            }
+                            .buttonStyle(IconChipButtonStyle(active: hudController.isVisible))
+                            .help("显示/隐藏置顶悬浮提词条 (快捷键 ⌥⇧H)")
+
+                            if !recorder.isRecording {
+                                Button {
+                                    pickAndImportAudioFile()
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "waveform.badge.plus")
+                                            .font(.system(size: 10))
+                                        Text("导入音频")
+                                    }
+                                }
+                                .buttonStyle(IconChipButtonStyle())
+                                .disabled(recorder.isImportingAudio)
+                                .help("导入本地 .m4a / .wav / .mp3 录音文件补转写（也可直接拖入本页面）")
+                            }
+                        }
+
+                        if !recorder.bookmarks.isEmpty {
+                            ScrollView(.horizontal, showsIndicators: false) {
+                                HStack(spacing: 6) {
+                                    ForEach(recorder.bookmarks) { bm in
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "bookmark.fill")
+                                                .font(.system(size: 9))
+                                                .foregroundStyle(p.amber)
+                                            Text("[\(bm.formattedTime)]")
+                                                .font(p.metaFont(10))
+                                                .foregroundStyle(p.textPrimary)
+                                            if !bm.snippet.isEmpty {
+                                                Text(bm.snippet)
+                                                    .font(.system(size: 10.5))
+                                                    .foregroundStyle(p.textSecondary)
+                                                    .lineLimit(1)
+                                                    .frame(maxWidth: 160, alignment: .leading)
+                                            }
+                                            Button {
+                                                recorder.removeBookmark(id: bm.id)
+                                            } label: {
+                                                Image(systemName: "xmark")
+                                                    .font(.system(size: 8.5, weight: .semibold))
+                                                    .foregroundStyle(p.textMuted)
+                                            }
+                                            .buttonStyle(.plain)
+                                        }
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 3)
+                                        .background(p.bgInput, in: Capsule())
+                                        .overlay(Capsule().strokeBorder(p.amber.opacity(0.45), lineWidth: 0.6))
+                                    }
+                                }
+                            }
                         }
                     }
 
@@ -462,6 +584,22 @@ struct MeetingRecorderView: View {
                             let needsNewName = viewUI.archiveProjectSelection == "__NEW__" && viewUI.newArchiveProjectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
                             Button {
+                                recorder.retranscribeLastRecordingHighAccuracy(settings: vm.settings)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if recorder.isRetranscribing {
+                                        ProgressView().controlSize(.mini)
+                                    } else {
+                                        Image(systemName: "sparkles")
+                                    }
+                                    Text(recorder.isRetranscribing ? "重转写中" : "高精度重转写")
+                                }
+                            }
+                            .buttonStyle(IconChipButtonStyle())
+                            .disabled(recorder.isRecording || recorder.isRetranscribing || recorder.lastRecordingURL == nil)
+                            .help("使用 Gemini 原生音频理解（或本地 Whisper）对完整录音做高精度双语校对转写")
+
+                            Button {
                                 if recorder.exportOriginalAudio() {
                                     vm.showToast("原音频已存储")
                                 }
@@ -601,7 +739,49 @@ struct MeetingRecorderView: View {
 
                     Spacer()
 
-                    if vm.meetingSummary != nil {
+                    if let summary = vm.meetingSummary {
+                        let projName: String? = {
+                            if let pid = recorder.selectedProjectID {
+                                return memoryStore.projects.first(where: { $0.id == pid })?.name
+                            }
+                            return nil
+                        }()
+                        Button {
+                            let md = MeetingMarkdownExporter.format(
+                                summary: summary,
+                                projectName: projName,
+                                bookmarks: recorder.bookmarks,
+                                transcript: recorder.fullTranscript
+                            )
+                            vm.copyToClipboard(md, label: "已复制 Markdown 纪要")
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "doc.on.doc")
+                                Text("复制 MD")
+                            }
+                        }
+                        .buttonStyle(IconChipButtonStyle())
+                        .help("复制格式化 Markdown 会议纪要")
+
+                        Button {
+                            let md = MeetingMarkdownExporter.format(
+                                summary: summary,
+                                projectName: projName,
+                                bookmarks: recorder.bookmarks,
+                                transcript: recorder.fullTranscript
+                            )
+                            if MeetingMarkdownExporter.saveMarkdownFile(content: md, suggestedName: summary.headline) {
+                                vm.showToast("已导出 Markdown 纪要")
+                            }
+                        } label: {
+                            HStack(spacing: 3) {
+                                Image(systemName: "square.and.arrow.up")
+                                Text("导出 .md")
+                            }
+                        }
+                        .buttonStyle(IconChipButtonStyle())
+                        .help("将会议纪要另存为 .md 文件")
+
                         Button("查看已归档纪要") {
                             withAnimation(DS.springTab) { vm.selectedTab = .memory }
                         }
@@ -765,6 +945,30 @@ struct MeetingRecorderView: View {
             .background(p.bgCanvas)
             .environmentObject(tm)
             .preferredColorScheme(tm.isDarkMode ? .dark : .light)
+        }
+        .onDrop(of: [.fileURL], isTargeted: nil) { providers in
+            guard !recorder.isRecording, let provider = providers.first else { return false }
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                guard let data = item as? Data,
+                      let url = URL(dataRepresentation: data, relativeTo: nil) else { return }
+                let allowed = ["m4a", "wav", "mp3", "caf", "aac"]
+                guard allowed.contains(url.pathExtension.lowercased()) else { return }
+                Task { @MainActor in
+                    recorder.importLocalAudioFile(url: url, vocabItems: vocabStore.items, settings: vm.settings)
+                }
+            }
+            return true
+        }
+    }
+
+    private func pickAndImportAudioFile() {
+        let panel = NSOpenPanel()
+        panel.title = "选择要补转写的会议录音"
+        panel.allowedContentTypes = [.audio, .mpeg4Audio, .wav, .mp3]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        if panel.runModal() == .OK, let url = panel.url {
+            recorder.importLocalAudioFile(url: url, vocabItems: vocabStore.items, settings: vm.settings)
         }
     }
 

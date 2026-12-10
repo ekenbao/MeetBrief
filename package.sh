@@ -2,7 +2,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-VERSION="1.1.0"
+VERSION="1.2.0"
 APP_BUNDLE="$SCRIPT_DIR/build/MeetBrief.app"
 DIST_DIR="$SCRIPT_DIR/dist"
 STAGE_DIR="$DIST_DIR/MeetBrief-${VERSION}"
@@ -19,7 +19,7 @@ mkdir -p "$STAGE_DIR"
 cp -R "$APP_BUNDLE" "$STAGE_DIR/MeetBrief.app"
 
 cat > "$STAGE_DIR/安装与使用说明.txt" << 'EOF'
-MeetBrief v1.1.0（macOS Apple Silicon / M1-M4）
+MeetBrief v1.2.0（macOS Apple Silicon / M1-M4）
 ==================================================
 
 一、安装方式

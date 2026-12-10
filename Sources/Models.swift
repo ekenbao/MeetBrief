@@ -1,5 +1,53 @@
+import AppKit
 import Foundation
+import Security
+import UniformTypeIdentifiers
 @preconcurrency import UserNotifications
+
+// MARK: - Keychain Storage Helper
+
+enum KeychainHelper {
+    private static let service = "com.local.MeetBrief.apiKey"
+    private static let account = "default"
+
+    static func loadAPIKey() -> String? {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var item: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &item)
+        guard status == errSecSuccess, let data = item as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    @discardableResult
+    static func saveAPIKey(_ value: String) -> Bool {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account
+        ]
+        if trimmed.isEmpty {
+            SecItemDelete(query as CFDictionary)
+            return true
+        }
+        guard let data = trimmed.data(using: .utf8) else { return false }
+        let updateAttrs: [String: Any] = [kSecValueData as String: data]
+        let updateStatus = SecItemUpdate(query as CFDictionary, updateAttrs as CFDictionary)
+        if updateStatus == errSecSuccess { return true }
+        if updateStatus == errSecItemNotFound {
+            var addQuery = query
+            addQuery[kSecValueData as String] = data
+            return SecItemAdd(addQuery as CFDictionary, nil) == errSecSuccess
+        }
+        return false
+    }
+}
 
 enum AIProvider: String, CaseIterable, Identifiable, Codable {
     case mimo = "小米 MiMo"
@@ -105,15 +153,34 @@ struct AISettings: Codable, Equatable {
     }
 
     static func load() -> AISettings {
-        guard let data = UserDefaults.standard.data(forKey: storageKey),
-              let decoded = try? JSONDecoder().decode(AISettings.self, from: data) else {
-            return AISettings()
+        var settings: AISettings
+        if let data = UserDefaults.standard.data(forKey: storageKey),
+           let decoded = try? JSONDecoder().decode(AISettings.self, from: data) {
+            settings = decoded
+        } else {
+            settings = AISettings()
         }
-        return decoded
+        if let kcKey = KeychainHelper.loadAPIKey(), !kcKey.isEmpty {
+            settings.apiKey = kcKey
+        } else if !settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            if KeychainHelper.saveAPIKey(settings.apiKey) {
+                var scrubbed = settings
+                scrubbed.apiKey = ""
+                if let data = try? JSONEncoder().encode(scrubbed) {
+                    UserDefaults.standard.set(data, forKey: Self.storageKey)
+                }
+            }
+        }
+        return settings
     }
 
     func save() {
-        if let data = try? JSONEncoder().encode(self) {
+        let savedToKeychain = KeychainHelper.saveAPIKey(apiKey)
+        var toStore = self
+        if savedToKeychain {
+            toStore.apiKey = ""
+        }
+        if let data = try? JSONEncoder().encode(toStore) {
             UserDefaults.standard.set(data, forKey: Self.storageKey)
         }
     }
@@ -708,6 +775,60 @@ struct MemoryExtractionUpdate: Codable, Equatable {
     }
 }
 
+struct GlossaryTerm: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var term: String
+    var meaning: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, term, meaning
+    }
+
+    init(id: UUID = UUID(), term: String, meaning: String = "") {
+        self.id = id
+        self.term = term
+        self.meaning = meaning
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
+        self.term = (try? c.decode(String.self, forKey: .term)) ?? ""
+        self.meaning = (try? c.decode(String.self, forKey: .meaning)) ?? ""
+    }
+}
+
+struct MeetingBookmark: Identifiable, Codable, Equatable {
+    var id: UUID = UUID()
+    var timestamp: TimeInterval
+    var label: String
+    var snippet: String
+
+    var formattedTime: String {
+        let total = max(0, Int(timestamp))
+        return String(format: "%02d:%02d", total / 60, total % 60)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case id, timestamp, label, snippet
+    }
+
+    init(id: UUID = UUID(), timestamp: TimeInterval, label: String = "重点", snippet: String = "") {
+        self.id = id
+        self.timestamp = timestamp
+        self.label = label
+        self.snippet = snippet
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
+        self.timestamp = (try? c.decode(TimeInterval.self, forKey: .timestamp)) ?? 0
+        self.label = (try? c.decode(String.self, forKey: .label)) ?? "重点"
+        self.snippet = (try? c.decode(String.self, forKey: .snippet)) ?? ""
+    }
+}
+
 struct MemoryEntry: Identifiable, Codable, Equatable {
     var id: UUID = UUID()
     var dateLabel: String
@@ -718,9 +839,10 @@ struct MemoryEntry: Identifiable, Codable, Equatable {
     var changeNote: String
     var recordingPath: String = ""
     var fullMinutes: String = ""
+    var bookmarks: [MeetingBookmark] = []
 
     enum CodingKeys: String, CodingKey {
-        case id, dateLabel, sourceType, topic, summary, openItems, changeNote, recordingPath, fullMinutes
+        case id, dateLabel, sourceType, topic, summary, openItems, changeNote, recordingPath, fullMinutes, bookmarks
     }
 
     init(
@@ -732,7 +854,8 @@ struct MemoryEntry: Identifiable, Codable, Equatable {
         openItems: [String],
         changeNote: String,
         recordingPath: String = "",
-        fullMinutes: String = ""
+        fullMinutes: String = "",
+        bookmarks: [MeetingBookmark] = []
     ) {
         self.id = id
         self.dateLabel = dateLabel
@@ -743,6 +866,7 @@ struct MemoryEntry: Identifiable, Codable, Equatable {
         self.changeNote = changeNote
         self.recordingPath = recordingPath
         self.fullMinutes = fullMinutes
+        self.bookmarks = bookmarks
     }
 
     init(from decoder: Decoder) throws {
@@ -756,6 +880,7 @@ struct MemoryEntry: Identifiable, Codable, Equatable {
         self.changeNote = (try? c.decode(String.self, forKey: .changeNote)) ?? ""
         self.recordingPath = (try? c.decode(String.self, forKey: .recordingPath)) ?? ""
         self.fullMinutes = (try? c.decode(String.self, forKey: .fullMinutes)) ?? ""
+        self.bookmarks = (try? c.decode([MeetingBookmark].self, forKey: .bookmarks)) ?? []
     }
 }
 
@@ -764,6 +889,28 @@ struct ProjectMemory: Identifiable, Codable, Equatable {
     var name: String
     var updatedAt: Date = Date()
     var entries: [MemoryEntry] = []
+    var glossary: [GlossaryTerm] = []
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, updatedAt, entries, glossary
+    }
+
+    init(id: UUID = UUID(), name: String, updatedAt: Date = Date(), entries: [MemoryEntry] = [], glossary: [GlossaryTerm] = []) {
+        self.id = id
+        self.name = name
+        self.updatedAt = updatedAt
+        self.entries = entries
+        self.glossary = glossary
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = (try? c.decode(UUID.self, forKey: .id)) ?? UUID()
+        self.name = (try? c.decode(String.self, forKey: .name)) ?? "未命名项目"
+        self.updatedAt = (try? c.decode(Date.self, forKey: .updatedAt)) ?? Date()
+        self.entries = (try? c.decode([MemoryEntry].self, forKey: .entries)) ?? []
+        self.glossary = (try? c.decode([GlossaryTerm].self, forKey: .glossary)) ?? []
+    }
 }
 
 @MainActor
@@ -810,13 +957,80 @@ final class MemoryStore: ObservableObject {
         return String(joined.prefix(2400))
     }
 
+    /// 生成指定项目的术语表与未完成待办上下文（用于注入实时翻译、回复建议与纪要生成）
+    func projectContextPrompt(projectID: UUID?, followUpItems: [FollowUpItem] = []) -> String {
+        guard let pid = projectID, let project = projects.first(where: { $0.id == pid }) else { return "" }
+        var parts: [String] = ["当前关联项目：\(project.name)"]
+        if !project.glossary.isEmpty {
+            let terms = project.glossary.prefix(30).map { t in
+                t.meaning.isEmpty ? t.term : "\(t.term)（\(t.meaning)）"
+            }.joined(separator: "；")
+            parts.append("项目专有术语表（遇到谐音或简写请优先按此还原）：\(terms)")
+        }
+        let openTasks = followUpItems
+            .filter { !$0.isCompleted && $0.projectName.lowercased() == project.name.lowercased() }
+            .prefix(6)
+            .map { $0.title }
+        if !openTasks.isEmpty {
+            parts.append("该项目未完成待办：\(openTasks.joined(separator: "；"))")
+        }
+        let recentEntries = project.entries.prefix(2).map { "[\($0.dateLabel)] \($0.topic)：\($0.summary)" }
+        if !recentEntries.isEmpty {
+            parts.append("最近进展：\(recentEntries.joined(separator: " | "))")
+        }
+        return String(parts.joined(separator: "\n").prefix(1400))
+    }
+
+    func addGlossaryTerm(projectID: UUID, term: String, meaning: String) {
+        let t = term.trimmingCharacters(in: .whitespacesAndNewlines)
+        let m = meaning.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, let idx = projects.firstIndex(where: { $0.id == projectID }) else { return }
+        if let existing = projects[idx].glossary.firstIndex(where: { $0.term.lowercased() == t.lowercased() }) {
+            projects[idx].glossary[existing].meaning = m
+        } else {
+            projects[idx].glossary.insert(GlossaryTerm(term: t, meaning: m), at: 0)
+        }
+        projects[idx].updatedAt = Date()
+        save()
+    }
+
+    func removeGlossaryTerm(projectID: UUID, termID: UUID) {
+        guard let idx = projects.firstIndex(where: { $0.id == projectID }) else { return }
+        projects[idx].glossary.removeAll { $0.id == termID }
+        projects[idx].updatedAt = Date()
+        save()
+    }
+
+    func updateRecordingPath(from oldPath: String, to newPath: String) {
+        guard !oldPath.isEmpty, oldPath != newPath else { return }
+        var changed = false
+        for pIdx in projects.indices {
+            for eIdx in projects[pIdx].entries.indices {
+                if projects[pIdx].entries[eIdx].recordingPath == oldPath {
+                    projects[pIdx].entries[eIdx].recordingPath = newPath
+                    changed = true
+                }
+            }
+        }
+        if changed { save() }
+    }
+
+    func updateEntryMinutes(projectID: UUID, entryID: UUID, fullMinutes: String) {
+        guard let pIdx = projects.firstIndex(where: { $0.id == projectID }),
+              let eIdx = projects[pIdx].entries.firstIndex(where: { $0.id == entryID }) else { return }
+        projects[pIdx].entries[eIdx].fullMinutes = fullMinutes
+        projects[pIdx].updatedAt = Date()
+        save()
+    }
+
     /// 自动按 AI 提取结果归类到已有项目或新建项目；返回归档到的项目名列表
     @discardableResult
     func applyExtractedUpdates(
         _ updates: [MemoryExtractionUpdate],
         sourceType: String,
         recordingPath: String = "",
-        fullMinutes: String = ""
+        fullMinutes: String = "",
+        bookmarks: [MeetingBookmark] = []
     ) -> [String] {
         guard !updates.isEmpty else { return [] }
         let fmt = DateFormatter()
@@ -842,7 +1056,8 @@ final class MemoryStore: ObservableObject {
                 openItems: u.openItems,
                 changeNote: u.changeNote.trimmingCharacters(in: .whitespacesAndNewlines),
                 recordingPath: attachHere ? recordingPath : "",
-                fullMinutes: attachHere ? fullMinutes : ""
+                fullMinutes: attachHere ? fullMinutes : "",
+                bookmarks: attachHere ? bookmarks : []
             )
 
             let normalized = name.lowercased()
@@ -1049,3 +1264,278 @@ final class FollowUpStore: ObservableObject {
         UNUserNotificationCenter.current().removePendingNotificationRequests(withIdentifiers: ["MeetBrief.FollowUp.\(id.uuidString)"])
     }
 }
+
+// MARK: - API Usage & Estimated Token Store
+
+struct ProviderUsageRecord: Codable, Equatable, Identifiable {
+    var id: String { providerRaw }
+    var providerRaw: String
+    var callCount: Int = 0
+    var estimatedInputTokens: Int = 0
+    var estimatedOutputTokens: Int = 0
+    var lastUsedAt: Date? = nil
+
+    var totalTokens: Int { estimatedInputTokens + estimatedOutputTokens }
+}
+
+@MainActor
+final class APIUsageStore: ObservableObject {
+    @Published var records: [String: ProviderUsageRecord] = [:]
+
+    private let fileURL: URL
+
+    var totalCalls: Int {
+        records.values.reduce(0) { $0 + $1.callCount }
+    }
+
+    var totalEstimatedTokens: Int {
+        records.values.reduce(0) { $0 + $1.totalTokens }
+    }
+
+    var sortedRecords: [ProviderUsageRecord] {
+        records.values.sorted { $0.callCount > $1.callCount }
+    }
+
+    init() {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = appSupport.appendingPathComponent("MeetBrief", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        self.fileURL = dir.appendingPathComponent("api_usage.json")
+        load()
+    }
+
+    func load() {
+        guard let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode([String: ProviderUsageRecord].self, from: data) else { return }
+        records = decoded
+    }
+
+    func save() {
+        if let data = try? JSONEncoder().encode(records) {
+            try? data.write(to: fileURL, options: .atomic)
+        }
+    }
+
+    func record(provider: AIProvider, promptChars: Int, responseChars: Int) {
+        let key = provider.rawValue
+        var rec = records[key] ?? ProviderUsageRecord(providerRaw: key)
+        rec.callCount += 1
+        rec.estimatedInputTokens += max(1, Int(Double(promptChars) / 2.2))
+        rec.estimatedOutputTokens += max(1, Int(Double(responseChars) / 2.2))
+        rec.lastUsedAt = Date()
+        records[key] = rec
+        save()
+    }
+
+    func reset() {
+        records = [:]
+        save()
+    }
+}
+
+// MARK: - Markdown Exporter (会议纪要一键导出)
+
+enum MeetingMarkdownExporter {
+    static func format(
+        summary: MeetingSummaryResult,
+        projectName: String? = nil,
+        bookmarks: [MeetingBookmark] = [],
+        transcript: String = ""
+    ) -> String {
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyy-MM-dd HH:mm"
+        var md: [String] = []
+        md.append("# \(summary.headline)")
+        md.append("")
+        var meta: [String] = ["- **时间**：\(fmt.string(from: Date()))"]
+        if let proj = projectName, !proj.isEmpty {
+            meta.append("- **项目**：\(proj)")
+        }
+        md.append(contentsOf: meta)
+        md.append("")
+
+        if !summary.summaryPoints.isEmpty {
+            md.append("## 核心结论")
+            for p in summary.summaryPoints {
+                md.append("- \(p)")
+            }
+            md.append("")
+        }
+
+        if !summary.memoryDiffNote.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            md.append("## 口径变化")
+            md.append("> \(summary.memoryDiffNote)")
+            md.append("")
+        }
+
+        if !summary.actionItems.isEmpty {
+            md.append("## 待办行动项")
+            md.append("| # | 事项 | 状态 |")
+            md.append("| :-: | :--- | :-: |")
+            for (idx, item) in summary.actionItems.enumerated() {
+                let escaped = item.replacingOccurrences(of: "|", with: "\\|")
+                md.append("| \(idx + 1) | \(escaped) | [ ] |")
+            }
+            md.append("")
+        }
+
+        if !bookmarks.isEmpty {
+            md.append("## 重点书签")
+            for bm in bookmarks {
+                let note = bm.snippet.isEmpty ? bm.label : "\(bm.label) — \(bm.snippet)"
+                md.append("- **[\(bm.formattedTime)]** \(note)")
+            }
+            md.append("")
+        }
+
+        let body = summary.translatedTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+            : summary.translatedTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !body.isEmpty {
+            md.append("## 会议译文 / 实录")
+            md.append(body)
+            md.append("")
+        }
+
+        return md.joined(separator: "\n")
+    }
+
+    static func format(entry: MemoryEntry, projectName: String) -> String {
+        var md: [String] = []
+        md.append("# \(entry.topic)")
+        md.append("")
+        md.append("- **项目**：\(projectName)")
+        md.append("- **时间**：\(entry.dateLabel)")
+        md.append("- **来源**：\(entry.sourceType)")
+        md.append("")
+        md.append("## 核心结论")
+        md.append(entry.summary)
+        md.append("")
+
+        if !entry.changeNote.isEmpty {
+            md.append("## 口径变化")
+            md.append("> \(entry.changeNote)")
+            md.append("")
+        }
+
+        if !entry.openItems.isEmpty {
+            md.append("## 待办行动项")
+            md.append("| # | 事项 | 状态 |")
+            md.append("| :-: | :--- | :-: |")
+            for (idx, item) in entry.openItems.enumerated() {
+                let escaped = item.replacingOccurrences(of: "|", with: "\\|")
+                md.append("| \(idx + 1) | \(escaped) | [ ] |")
+            }
+            md.append("")
+        }
+
+        if !entry.bookmarks.isEmpty {
+            md.append("## 重点书签")
+            for bm in entry.bookmarks {
+                let note = bm.snippet.isEmpty ? bm.label : "\(bm.label) — \(bm.snippet)"
+                md.append("- **[\(bm.formattedTime)]** \(note)")
+            }
+            md.append("")
+        }
+
+        if !entry.fullMinutes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            md.append("## 完整实录")
+            md.append(entry.fullMinutes)
+            md.append("")
+        }
+
+        return md.joined(separator: "\n")
+    }
+
+    @MainActor
+    @discardableResult
+    static func saveMarkdownFile(content: String, suggestedName: String) -> Bool {
+        let panel = NSSavePanel()
+        let safe = suggestedName
+            .replacingOccurrences(of: "/", with: "-")
+            .replacingOccurrences(of: ":", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        panel.nameFieldStringValue = "\(safe.isEmpty ? "MeetBrief-纪要" : safe).md"
+        panel.allowedContentTypes = [UTType(filenameExtension: "md") ?? .plainText]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return false }
+        do {
+            try content.write(to: url, atomically: true, encoding: .utf8)
+            return true
+        } catch {
+            return false
+        }
+    }
+}
+
+// MARK: - Local JSON Data Backup & Restore
+
+struct AppBackupPayload: Codable {
+    var version: String = "1.2.0"
+    var exportedAt: Date = Date()
+    var projects: [ProjectMemory]
+    var vocabItems: [VocabItem]
+    var lookupCounts: [String: Int]
+    var followUps: [FollowUpItem]
+}
+
+@MainActor
+enum AppBackupManager {
+    @discardableResult
+    static func exportBackup(
+        memoryStore: MemoryStore,
+        vocabStore: VocabStore,
+        followUpStore: FollowUpStore
+    ) -> String? {
+        let payload = AppBackupPayload(
+            projects: memoryStore.projects,
+            vocabItems: vocabStore.items,
+            lookupCounts: vocabStore.lookupCounts,
+            followUps: followUpStore.items
+        )
+        let panel = NSSavePanel()
+        let fmt = DateFormatter()
+        fmt.dateFormat = "yyyyMMdd-HHmm"
+        panel.nameFieldStringValue = "MeetBrief-Backup-\(fmt.string(from: Date())).json"
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        do {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(payload)
+            try data.write(to: url, options: .atomic)
+            return "已导出备份：\(url.lastPathComponent)"
+        } catch {
+            return "导出失败：\(error.localizedDescription)"
+        }
+    }
+
+    @discardableResult
+    static func importBackup(
+        memoryStore: MemoryStore,
+        vocabStore: VocabStore,
+        followUpStore: FollowUpStore
+    ) -> String? {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        do {
+            let data = try Data(contentsOf: url)
+            let payload = try JSONDecoder().decode(AppBackupPayload.self, from: data)
+            memoryStore.projects = payload.projects
+            memoryStore.save()
+            vocabStore.items = payload.vocabItems
+            vocabStore.lookupCounts = payload.lookupCounts
+            vocabStore.save()
+            followUpStore.items = payload.followUps
+            followUpStore.save()
+            return "已恢复 \(payload.projects.count) 个项目、\(payload.vocabItems.count) 条词库、\(payload.followUps.count) 条待办"
+        } catch {
+            return "导入失败：\(error.localizedDescription)"
+        }
+    }
+}
+

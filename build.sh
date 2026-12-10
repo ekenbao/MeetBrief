@@ -40,9 +40,9 @@ cat > "$CONTENTS/Info.plist" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.1.0</string>
+    <string>1.2.0</string>
     <key>CFBundleVersion</key>
-    <string>11</string>
+    <string>12</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>NSHighResolutionCapable</key>
@@ -70,10 +70,14 @@ swiftc \
     -framework Speech \
     -framework CoreMedia \
     -framework UserNotifications \
+    -framework Security \
+    -framework Carbon \
     "$SCRIPT_DIR/Sources/Models.swift" \
     "$SCRIPT_DIR/Sources/DesignSystem.swift" \
     "$SCRIPT_DIR/Sources/SpeechHelper.swift" \
     "$SCRIPT_DIR/Sources/WindowHelper.swift" \
+    "$SCRIPT_DIR/Sources/GlobalHotkeyManager.swift" \
+    "$SCRIPT_DIR/Sources/FloatingHUD.swift" \
     "$SCRIPT_DIR/Sources/AIService.swift" \
     "$SCRIPT_DIR/Sources/MeetingRecorder.swift" \
     "$SCRIPT_DIR/Sources/MeetingRecorderView.swift" \
