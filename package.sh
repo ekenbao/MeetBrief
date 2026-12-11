@@ -45,11 +45,14 @@ EOF
 # Create macOS-native ZIP (preserves resource forks, symlinks, code signature & icon)
 (cd "$DIST_DIR" && ditto -c -k --sequesterRsrc --keepParent "MeetBrief-${VERSION}" "$ZIP_PATH")
 
-# Try DMG if running outside sandbox (non-fatal if sandbox blocks virtual disk attach)
+# Try DMG if running outside sandbox (add Applications symlink for drag-to-install)
+ln -sfn /Applications "$STAGE_DIR/Applications"
 if hdiutil create -volname "MeetBrief ${VERSION}" -srcfolder "$STAGE_DIR" -ov -format UDZO "$DMG_PATH" >/dev/null 2>&1; then
     echo "DMG created: $DMG_PATH"
+    ls -lh "$DMG_PATH"
 else
     rm -f "$DMG_PATH"
 fi
+rm -f "$STAGE_DIR/Applications"
 
 ls -lh "$ZIP_PATH"
