@@ -29,6 +29,13 @@ enum RecognitionLanguage: String, CaseIterable, Identifiable {
     }
 }
 
+enum HighAccuracyState: Equatable {
+    case idle
+    case running(engine: String)
+    case completed(engine: String, time: String)
+    case failed(reason: String)
+}
+
 @MainActor
 final class MeetingRecorder: NSObject, ObservableObject {
     @Published var isRecording: Bool = false
@@ -105,6 +112,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
     @Published var isCompressingAudio: Bool = false
     @Published var isImportingAudio: Bool = false
     @Published var isRetranscribing: Bool = false
+    @Published var highAccuracyState: HighAccuracyState = .idle
     @Published var statusNote: String? = nil
 
     var latestTwoDisplayLines: [String] {
@@ -264,6 +272,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
     func runSimulationDemo(vocabItems: [VocabItem], settings: AISettings, meetingContext: String = "") {
         if isRecording { stopRecording() }
         errorMessage = nil
+        highAccuracyState = .idle
         demoSourceTitle = ""
         hasSavedCurrentSession = false
         lastSessionWasSimulation = true
@@ -668,6 +677,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
     func startRecording(vocabItems: [VocabItem], settings: AISettings, meetingContext: String = "") async {
         errorMessage = nil
         statusNote = nil
+        highAccuracyState = .idle
         demoSourceTitle = ""
         lastRecordingSizeLabel = nil
         hasSavedCurrentSession = false
@@ -933,6 +943,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
     func importLocalAudioFile(url: URL, vocabItems: [VocabItem], settings: AISettings) {
         if isRecording { stopRecording() }
         errorMessage = nil
+        highAccuracyState = .idle
         isImportingAudio = true
         statusNote = "正在导入并转写 \(url.lastPathComponent)..."
         cachedSettings = settings
@@ -969,8 +980,9 @@ final class MeetingRecorder: NSObject, ObservableObject {
                 }
 
                 // 优先使用 Gemini 原生音频理解（若已配置 Gemini Key），否则使用系统原生 SFSpeechURLRecognitionRequest
+                let usedHighAccuracy = (settings.provider == .gemini && settings.isConfigured)
                 let transcribed: String
-                if settings.provider == .gemini && settings.isConfigured {
+                if usedHighAccuracy {
                     transcribed = try await AIService.transcribeAudioHighAccuracy(
                         fileURL: destURL,
                         languageHint: self.language.rawValue,
@@ -987,6 +999,11 @@ final class MeetingRecorder: NSObject, ObservableObject {
                     self.liveSegmentText = ""
                     self.isImportingAudio = false
                     self.statusNote = "导入音频转写完成"
+                    if usedHighAccuracy {
+                        self.highAccuracyState = .completed(engine: settings.provider.rawValue, time: self.currentTimeLabel())
+                    } else {
+                        self.highAccuracyState = .idle
+                    }
                     if self.liveTranslateEnabled {
                         self.scanAndTranslateEnglish(in: transcribed, speaker: "音频")
                     }
@@ -1043,7 +1060,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
         if !silentOnFailure { errorMessage = nil }
         isRetranscribing = true
         let engineLabel = settings.isConfigured ? settings.provider.rawValue : "演示模式"
-        statusNote = "正在高精度重写（\(engineLabel)）..."
+        highAccuracyState = .running(engine: engineLabel)
+        statusNote = nil
         cachedSettings = settings
         let projectCtx = AppRuntime.shared.memoryStore.projectContextPrompt(
             projectID: selectedProjectID,
@@ -1066,25 +1084,18 @@ final class MeetingRecorder: NSObject, ObservableObject {
                     self.transcriptText = text
                     self.fullTranslationText = ""
                     self.isRetranscribing = false
-                    let doneLabel = "已完成高精度重写（\(engineLabel)）"
-                    self.statusNote = doneLabel
+                    self.highAccuracyState = .completed(engine: engineLabel, time: self.currentTimeLabel())
                     if self.liveTranslateEnabled {
                         self.scanAndTranslateEnglish(in: text, speaker: "高精度")
                     }
                     if self.liveFullTranslateEnabled {
                         self.retranslateFullTranscript(settings: settings)
                     }
-                    Task { [weak self] in
-                        try? await Task.sleep(nanoseconds: 3_500_000_000)
-                        await MainActor.run {
-                            if self?.statusNote == doneLabel { self?.statusNote = nil }
-                        }
-                    }
                 }
             } catch {
                 await MainActor.run {
                     self.isRetranscribing = false
-                    self.statusNote = nil
+                    self.highAccuracyState = .failed(reason: error.localizedDescription)
                     if !silentOnFailure {
                         self.errorMessage = error.localizedDescription
                     }
@@ -1102,6 +1113,7 @@ final class MeetingRecorder: NSObject, ObservableObject {
         lastRecordingSizeLabel = nil
         elapsedSeconds = 0
         bookmarks.removeAll()
+        highAccuracyState = .idle
         statusNote = nil
         liveTranslationText = ""
         liveSegmentText = ""

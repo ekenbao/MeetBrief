@@ -333,11 +333,7 @@ struct MeetingRecorderView: View {
                             .background(p.bgInput, in: RoundedRectangle(cornerRadius: p.smallRadius + 1, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: p.smallRadius + 1, style: .continuous).strokeBorder(p.border, lineWidth: 0.6))
 
-                            if viewUI.transcriptTab != .translation && !recorder.transcriptText.isEmpty && !viewUI.isEditingTranscript {
-                                Text("点击英文定位右侧")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(p.textMuted)
-                            }
+                            highAccuracyStatusBadge(p: p)
 
                             Spacer()
 
@@ -1025,6 +1021,78 @@ struct MeetingRecorderView: View {
                 }
             }
             return true
+        }
+    }
+
+    @ViewBuilder
+    private func highAccuracyStatusBadge(p: ThemePalette) -> some View {
+        switch recorder.highAccuracyState {
+        case .running(let engine):
+            HStack(spacing: 4) {
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.75)
+                Text("高精度重写中 · \(engine)")
+                    .font(.system(size: 10, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(p.accent)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(p.accent.opacity(0.12), in: Capsule())
+
+        case .completed(let engine, let time):
+            HStack(spacing: 4) {
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.system(size: 9.5))
+                Text("已高精度重写 · \(engine)")
+                    .font(.system(size: 10, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(p.emerald)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 3)
+            .background(p.emerald.opacity(0.12), in: Capsule())
+            .overlay(Capsule().strokeBorder(p.emerald.opacity(0.32), lineWidth: 0.6))
+            .help("已完成高精度重写（\(engine) · \(time)）")
+
+        case .failed(let reason):
+            Button {
+                recorder.retranscribeLastRecordingHighAccuracy(settings: vm.settings, silentOnFailure: false)
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 9.5))
+                    Text("重写失败 · 点此重试")
+                        .font(.system(size: 10, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(p.amber)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(p.amber.opacity(0.12), in: Capsule())
+                .overlay(Capsule().strokeBorder(p.amber.opacity(0.35), lineWidth: 0.6))
+            }
+            .buttonStyle(.plain)
+            .help("上次高精度重写失败：\(reason)（点击重试）")
+
+        case .idle:
+            if !recorder.isRecording && !recorder.transcriptText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(p.textMuted.opacity(0.65))
+                        .frame(width: 5, height: 5)
+                    Text("实时初稿")
+                        .font(.system(size: 10, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(p.textSecondary)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(p.bgInput, in: Capsule())
+                .overlay(Capsule().strokeBorder(p.border, lineWidth: 0.6))
+                .help("当前为实时语音识别初稿，尚未经过高精度重写")
+            }
         }
     }
 
