@@ -2,6 +2,13 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
+enum TranscriptDisplayTab: String, CaseIterable, Identifiable {
+    case original = "原文"
+    case translation = "中文译文"
+    case bilingual = "双语"
+    var id: String { rawValue }
+}
+
 struct MeetingRecorderView: View {
     @EnvironmentObject var tm: ThemeManager
     @ObservedObject var vm: AppViewModel
@@ -13,19 +20,46 @@ struct MeetingRecorderView: View {
     @ObservedObject private var hudController = AppRuntime.shared.hudController
     @StateObject private var viewUI = MeetingRecorderUIState()
 
+    private var linkedProject: ProjectMemory? {
+        guard let pid = recorder.selectedProjectID else { return nil }
+        return memoryStore.projects.first(where: { $0.id == pid })
+    }
+
     var body: some View {
         let p = tm.p
         HSplitView {
-            // Left: Live Audio Controls + Hover-Linked Transcript + Auto Quick Replies
+            // Left: Streamlined Meeting Cockpit (Audio -> Unified Transcript/Translation -> Auto Replies -> Archive)
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    // 1. Live Audio Spectrum + Controls
+                VStack(alignment: .leading, spacing: 14) {
+                    // 1. Live Audio Spectrum + Single Clean Primary Control Bar
                     VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text(tm.theme == .instrument ? "01 // AUDIO SPECTRUM" : "实时音频")
+                        HStack(spacing: 6) {
+                            Text(tm.theme == .instrument ? "01 // AUDIO" : "实时音频")
                                 .font(p.metaFont(10))
                                 .tracking(0.8)
                                 .foregroundStyle(p.textMuted)
+
+                            if let proj = linkedProject {
+                                HStack(spacing: 4) {
+                                    Image(systemName: "folder.fill")
+                                        .font(.system(size: 8.5))
+                                    Text(proj.glossary.isEmpty ? proj.name : "\(proj.name)·\(proj.glossary.count)术语")
+                                        .font(.system(size: 10, weight: .medium))
+                                        .lineLimit(1)
+                                    Button {
+                                        recorder.selectedProjectID = nil
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 8, weight: .bold))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                .foregroundStyle(p.accent)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(p.accent.opacity(0.12), in: Capsule())
+                            }
+
                             if !recorder.demoSourceTitle.isEmpty {
                                 Text(recorder.demoSourceTitle)
                                     .font(.system(size: 10, weight: .medium))
@@ -36,6 +70,7 @@ struct MeetingRecorderView: View {
                                     .padding(.vertical, 2)
                                     .background(p.bgInput, in: Capsule())
                             }
+
                             if let note = recorder.statusNote {
                                 Text(note)
                                     .font(.system(size: 10, weight: .medium))
@@ -45,7 +80,9 @@ struct MeetingRecorderView: View {
                                     .padding(.vertical, 2)
                                     .background(p.accent.opacity(0.14), in: Capsule())
                             }
+
                             Spacer()
+
                             if recorder.isRecording {
                                 HStack(spacing: 5) {
                                     RecordingPulseDot()
@@ -56,7 +93,7 @@ struct MeetingRecorderView: View {
                             } else if recorder.isImportingAudio || recorder.isRetranscribing || recorder.isCompressingAudio {
                                 HStack(spacing: 5) {
                                     ProgressView().controlSize(.mini)
-                                    Text(recorder.isRetranscribing ? "高精度重转写中" : (recorder.isImportingAudio ? "导入转写中" : "压缩 .m4a 中"))
+                                    Text(recorder.isRetranscribing ? "高精度重写中" : (recorder.isImportingAudio ? "导入转写中" : "压缩中"))
                                         .font(p.metaFont(10))
                                         .foregroundStyle(p.accent)
                                 }
@@ -69,6 +106,7 @@ struct MeetingRecorderView: View {
 
                         LiveWaveformView(meter: recorder.meter, isRecording: recorder.isRecording)
 
+                        // Single Primary Control Row (Progressive Disclosure: recording shows Bookmark+HUD; idle tucks secondary actions into "更多")
                         HStack(spacing: 8) {
                             HStack(spacing: 2) {
                                 ForEach(RecordingSource.allCases) { src in
@@ -86,7 +124,7 @@ struct MeetingRecorderView: View {
                                     }
                                     .buttonStyle(.plain)
                                     .disabled(recorder.isRecording)
-                                    .help(src == .both ? "同时录制 Teams 对方声音与你自己的麦克风（开会默认推荐）" : (src == .systemAudio ? "仅录制电脑里 Teams / Zoom 对方声音" : "仅录制你自己的麦克风声音"))
+                                    .help(src == .both ? "同时录制 Teams 对方声音与你自己的麦克风（推荐）" : (src == .systemAudio ? "仅录制电脑里 Teams / Zoom 对方声音" : "仅录制你自己的麦克风声音"))
                                 }
                             }
                             .padding(2)
@@ -102,17 +140,90 @@ struct MeetingRecorderView: View {
                             .labelsHidden()
                             .pickerStyle(.menu)
                             .disabled(recorder.isRecording)
-                            .frame(width: 96)
+                            .frame(width: 92)
 
                             Spacer()
 
-                            if !recorder.isRecording {
-                                Button("模拟测试") {
-                                    vm.meetingResult = nil
-                                    viewUI.isEditingTranscript = false
-                                    recorder.runSimulationDemo(vocabItems: vocabStore.items, settings: vm.settings, meetingContext: vm.meetingContext)
+                            if recorder.isRecording {
+                                Button {
+                                    recorder.addBookmark()
+                                } label: {
+                                    HStack(spacing: 3) {
+                                        Image(systemName: "bookmark.fill")
+                                            .font(.system(size: 10))
+                                        Text(recorder.bookmarks.isEmpty ? "标重点" : "重点 \(recorder.bookmarks.count)")
+                                    }
                                 }
-                                .buttonStyle(IconChipButtonStyle())
+                                .buttonStyle(IconChipButtonStyle(active: !recorder.bookmarks.isEmpty))
+                                .help("标记重点书签 (⌥⇧M)")
+
+                                Button {
+                                    hudController.toggle()
+                                } label: {
+                                    Image(systemName: "rectangle.on.rectangle.angled")
+                                        .font(.system(size: 11))
+                                }
+                                .buttonStyle(IconChipButtonStyle(active: hudController.isVisible))
+                                .help("显示 / 隐藏置顶悬浮提词条 (⌥⇧H)")
+                            } else {
+                                Menu {
+                                    Button {
+                                        vm.meetingResult = nil
+                                        viewUI.isEditingTranscript = false
+                                        recorder.runSimulationDemo(vocabItems: vocabStore.items, settings: vm.settings, meetingContext: vm.meetingContext)
+                                    } label: {
+                                        Label("模拟测试（粤英 / 英文播客）", systemImage: "play.circle")
+                                    }
+
+                                    Button {
+                                        pickAndImportAudioFile()
+                                    } label: {
+                                        Label("导入本地音频补转写...", systemImage: "waveform.badge.plus")
+                                    }
+                                    .disabled(recorder.isImportingAudio)
+
+                                    Divider()
+
+                                    Menu {
+                                        Button {
+                                            recorder.selectedProjectID = nil
+                                        } label: {
+                                            Text(recorder.selectedProjectID == nil ? "✓ 自动识别" : "自动识别")
+                                        }
+                                        if !memoryStore.projects.isEmpty { Divider() }
+                                        ForEach(memoryStore.projects) { proj in
+                                            let selected = recorder.selectedProjectID == proj.id
+                                            let title = proj.glossary.isEmpty ? proj.name : "\(proj.name)（\(proj.glossary.count)术语）"
+                                            Button {
+                                                recorder.selectedProjectID = proj.id
+                                                viewUI.archiveProjectSelection = proj.name
+                                            } label: {
+                                                Text(selected ? "✓ \(title)" : title)
+                                            }
+                                        }
+                                    } label: {
+                                        Label("关联项目（注入术语）", systemImage: "folder.badge.gearshape")
+                                    }
+
+                                    Button {
+                                        hudController.toggle()
+                                    } label: {
+                                        Label(hudController.isVisible ? "隐藏悬浮提词条 (⌥⇧H)" : "打开悬浮提词条 (⌥⇧H)", systemImage: "rectangle.on.rectangle.angled")
+                                    }
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "ellipsis.circle")
+                                        Text("更多")
+                                    }
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(p.textSecondary)
+                                    .padding(.horizontal, 9)
+                                    .frame(height: 28)
+                                    .background(p.bgInput, in: RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous).strokeBorder(p.border, lineWidth: 0.65))
+                                }
+                                .menuStyle(.borderlessButton)
+                                .fixedSize()
                             }
 
                             Button {
@@ -125,74 +236,6 @@ struct MeetingRecorderView: View {
                                 )
                             }
                             .buttonStyle(TactileButtonStyle(prominent: true, tint: recorder.isRecording ? p.rose : p.accent))
-                        }
-
-                        // v1.2 快捷工具栏：关联项目（注入术语）+ 标重点 + 悬浮提词条 + 导入本地音频
-                        HStack(spacing: 6) {
-                            HStack(spacing: 4) {
-                                Image(systemName: "folder.badge.gearshape")
-                                    .font(.system(size: 10.5))
-                                    .foregroundStyle(p.textMuted)
-                                Picker("", selection: $recorder.selectedProjectID) {
-                                    Text("关联项目：自动").tag(UUID?.none)
-                                    ForEach(memoryStore.projects) { proj in
-                                        let gCount = proj.glossary.count
-                                        Text(gCount > 0 ? "\(proj.name)（\(gCount)术语）" : proj.name)
-                                            .tag(UUID?.some(proj.id))
-                                    }
-                                }
-                                .labelsHidden()
-                                .pickerStyle(.menu)
-                                .frame(maxWidth: 165)
-                                .onChange(of: recorder.selectedProjectID) { _, newID in
-                                    if let id = newID,
-                                       let proj = memoryStore.projects.first(where: { $0.id == id }) {
-                                        viewUI.archiveProjectSelection = proj.name
-                                    }
-                                }
-                            }
-
-                            Spacer()
-
-                            Button {
-                                recorder.addBookmark()
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "bookmark.fill")
-                                        .font(.system(size: 10))
-                                    Text(recorder.bookmarks.isEmpty ? "标重点" : "重点 \(recorder.bookmarks.count)")
-                                }
-                            }
-                            .buttonStyle(IconChipButtonStyle(active: !recorder.bookmarks.isEmpty))
-                            .disabled(!recorder.isRecording && recorder.fullTranscript.isEmpty)
-                            .help("标记当前时间点为重点书签 (快捷键 ⌥⇧M)")
-
-                            Button {
-                                hudController.toggle()
-                            } label: {
-                                HStack(spacing: 3) {
-                                    Image(systemName: "rectangle.on.rectangle.angled")
-                                        .font(.system(size: 10))
-                                    Text("悬浮提词")
-                                }
-                            }
-                            .buttonStyle(IconChipButtonStyle(active: hudController.isVisible))
-                            .help("显示/隐藏置顶悬浮提词条 (快捷键 ⌥⇧H)")
-
-                            if !recorder.isRecording {
-                                Button {
-                                    pickAndImportAudioFile()
-                                } label: {
-                                    HStack(spacing: 3) {
-                                        Image(systemName: "waveform.badge.plus")
-                                            .font(.system(size: 10))
-                                        Text("导入音频")
-                                    }
-                                }
-                                .buttonStyle(IconChipButtonStyle())
-                                .disabled(recorder.isImportingAudio)
-                                .help("导入本地 .m4a / .wav / .mp3 录音文件补转写（也可直接拖入本页面）")
-                            }
                         }
 
                         if !recorder.bookmarks.isEmpty {
@@ -259,14 +302,38 @@ struct MeetingRecorderView: View {
                         }
                     }
 
-                    // 2. Hover-Linked Live Transcript
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text(tm.theme == .instrument ? "02 // TRANSCRIPT" : "转写原文")
-                                .font(tm.theme == .instrument ? p.metaFont(10.5) : .system(size: 12, weight: .semibold))
-                                .foregroundStyle(p.textSecondary)
+                    // 2. Unified Transcript & Translation Card (Segmented Tabs: 原文 | 中文译文 | 双语)
+                    VStack(alignment: .leading, spacing: 7) {
+                        HStack(spacing: 8) {
+                            HStack(spacing: 2) {
+                                ForEach(TranscriptDisplayTab.allCases) { tab in
+                                    let active = viewUI.transcriptTab == tab
+                                    Button {
+                                        withAnimation(DS.springSnappy) {
+                                            viewUI.transcriptTab = tab
+                                            if tab == .translation { viewUI.isEditingTranscript = false }
+                                        }
+                                    } label: {
+                                        HStack(spacing: 4) {
+                                            Text(tab.rawValue)
+                                            if tab == .translation && recorder.isTranslatingFull {
+                                                ProgressView().controlSize(.mini).scaleEffect(0.75)
+                                            }
+                                        }
+                                        .font(.system(size: 11, weight: active ? .semibold : .medium))
+                                        .foregroundStyle(active ? p.accent : p.textSecondary)
+                                        .padding(.horizontal, 9)
+                                        .frame(height: 22)
+                                        .background(active ? p.bgElevated : Color.clear, in: RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous))
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(2)
+                            .background(p.bgInput, in: RoundedRectangle(cornerRadius: p.smallRadius + 1, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: p.smallRadius + 1, style: .continuous).strokeBorder(p.border, lineWidth: 0.6))
 
-                            if !recorder.transcriptText.isEmpty && !viewUI.isEditingTranscript {
+                            if viewUI.transcriptTab != .translation && !recorder.transcriptText.isEmpty && !viewUI.isEditingTranscript {
                                 Text("点击英文定位右侧")
                                     .font(.system(size: 10))
                                     .foregroundStyle(p.textMuted)
@@ -274,50 +341,132 @@ struct MeetingRecorderView: View {
 
                             Spacer()
 
-                            Toggle("实时译词", isOn: $recorder.liveTranslateEnabled)
-                                .toggleStyle(.switch)
-                                .controlSize(.mini)
-                                .font(.system(size: 11))
-                                .foregroundStyle(p.textSecondary)
-
-                            if !recorder.transcriptText.isEmpty {
-                                Button(viewUI.isEditingTranscript ? "完成" : "编辑") {
-                                    viewUI.isEditingTranscript.toggle()
-                                }
-                                .buttonStyle(IconChipButtonStyle(active: viewUI.isEditingTranscript))
-                            }
-
-                            Button("清空") {
-                                withAnimation(DS.springSnappy) {
-                                    recorder.clearTranscript()
+                            if viewUI.isEditingTranscript {
+                                Button("完成") {
                                     viewUI.isEditingTranscript = false
                                 }
+                                .buttonStyle(IconChipButtonStyle(active: true))
                             }
-                            .buttonStyle(IconChipButtonStyle())
-                            .disabled(recorder.isRecording)
-                        }
 
-                        if !recorder.transcriptText.isEmpty && !viewUI.isEditingTranscript {
-                            HoverableTranscriptView(
-                                text: recorder.transcriptText,
-                                highlightedTerms: recorder.liveHits.map { $0.english },
-                                selectedTerm: recorder.hoveredEnglishTerm,
-                                accentColor: NSColor(p.accent),
-                                remoteColor: NSColor(p.emerald),
-                                textColor: NSColor(p.textPrimary),
-                                onSelectTerm: { term in
-                                    withAnimation(.easeOut(duration: 0.16)) {
-                                        recorder.selectEnglishTerm(term)
+                            Menu {
+                                if !recorder.transcriptText.isEmpty {
+                                    Button {
+                                        viewUI.transcriptTab = .original
+                                        viewUI.isEditingTranscript.toggle()
+                                    } label: {
+                                        Label(viewUI.isEditingTranscript ? "完成编辑" : "编辑原文", systemImage: "pencil")
                                     }
                                 }
-                            )
-                            .frame(height: 152)
-                            .padding(8)
-                            .background(p.bgInput, in: RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous).strokeBorder(p.border, lineWidth: 0.75))
-                        } else {
-                            DeepEditorBox(text: $recorder.transcriptText, placeholder: "录音后实时转写（自动区分 [对方] 与 [我]），也可直接粘贴 Teams 字幕...", fontSize: 13)
-                                .frame(height: 152)
+
+                                Button {
+                                    recorder.retranslateFullTranscript(settings: vm.settings)
+                                } label: {
+                                    Label("重新翻译全文", systemImage: "arrow.triangle.2.circlepath")
+                                }
+                                .disabled(recorder.isTranslatingFull || recorder.fullTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                                if !recorder.fullTranslationText.isEmpty || !recorder.liveTranslationText.isEmpty {
+                                    Button {
+                                        let combined = [recorder.fullTranslationText, recorder.liveTranslationText]
+                                            .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+                                            .joined(separator: "\n")
+                                        vm.copyToClipboard(combined, label: "已复制译文")
+                                    } label: {
+                                        Label("复制中文译文", systemImage: "doc.on.doc")
+                                    }
+                                }
+
+                                Divider()
+
+                                Toggle("实时捕捉英文词句", isOn: $recorder.liveTranslateEnabled)
+                                Toggle("自动生成中文译文", isOn: $recorder.liveFullTranslateEnabled)
+
+                                Divider()
+
+                                Button(role: .destructive) {
+                                    withAnimation(DS.springSnappy) {
+                                        recorder.clearTranscript()
+                                        viewUI.isEditingTranscript = false
+                                    }
+                                } label: {
+                                    Label("清空当前内容", systemImage: "trash")
+                                }
+                                .disabled(recorder.isRecording)
+                            } label: {
+                                Image(systemName: "ellipsis")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(p.textSecondary)
+                                    .frame(width: 26, height: 24)
+                                    .background(p.bgInput, in: RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous).strokeBorder(p.border, lineWidth: 0.6))
+                            }
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                        }
+
+                        let displayTranslation: String = {
+                            let committed = recorder.fullTranslationText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let live = recorder.liveTranslationText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            if committed.isEmpty { return live }
+                            if live.isEmpty { return committed }
+                            return committed + "\n" + live
+                        }()
+
+                        if viewUI.transcriptTab == .original || viewUI.transcriptTab == .bilingual {
+                            let boxHeight: CGFloat = viewUI.transcriptTab == .bilingual ? 128 : 210
+                            if !recorder.transcriptText.isEmpty && !viewUI.isEditingTranscript {
+                                HoverableTranscriptView(
+                                    text: recorder.transcriptText,
+                                    highlightedTerms: recorder.liveHits.map { $0.english },
+                                    selectedTerm: recorder.hoveredEnglishTerm,
+                                    accentColor: NSColor(p.accent),
+                                    remoteColor: NSColor(p.emerald),
+                                    textColor: NSColor(p.textPrimary),
+                                    onSelectTerm: { term in
+                                        withAnimation(.easeOut(duration: 0.16)) {
+                                            recorder.selectEnglishTerm(term)
+                                        }
+                                    }
+                                )
+                                .frame(height: boxHeight)
+                                .padding(8)
+                                .background(p.bgInput, in: RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous).strokeBorder(p.border, lineWidth: 0.75))
+                            } else {
+                                DeepEditorBox(text: $recorder.transcriptText, placeholder: "点击「开始录音」实时转写（或直接拖入音频文件 / 粘贴字幕）...", fontSize: 13)
+                                    .frame(height: boxHeight)
+                            }
+                        }
+
+                        if viewUI.transcriptTab == .translation || viewUI.transcriptTab == .bilingual {
+                            let transHeight: CGFloat = viewUI.transcriptTab == .bilingual ? 114 : 210
+                            if !displayTranslation.isEmpty {
+                                HoverableTranscriptView(
+                                    text: displayTranslation,
+                                    highlightedTerms: [],
+                                    selectedTerm: nil,
+                                    accentColor: NSColor(p.accent),
+                                    remoteColor: NSColor(p.emerald),
+                                    textColor: NSColor(p.textPrimary),
+                                    onSelectTerm: { _ in }
+                                )
+                                .frame(height: transHeight)
+                                .padding(8)
+                                .background(p.bgInput, in: RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous).strokeBorder(p.border, lineWidth: 0.75))
+                            } else {
+                                VStack(alignment: .leading) {
+                                    Text("随会议转写实时生成完整中文译文，录音结束后自动高精度重写并刷新。")
+                                        .font(.system(size: 12))
+                                        .foregroundStyle(p.textMuted)
+                                    Spacer()
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .frame(height: transHeight)
+                                .padding(10)
+                                .background(p.bgInput, in: RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous).strokeBorder(p.border, lineWidth: 0.75))
+                            }
                         }
 
                         if !recorder.liveRemoteText.isEmpty {
@@ -360,85 +509,10 @@ struct MeetingRecorderView: View {
                         }
                     }
 
-                    // 3. Real-Time Full Translation (同步全文译文)
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack(spacing: 8) {
-                            Text(tm.theme == .instrument ? "03 // FULL TRANSLATION" : "译文全文")
-                                .font(tm.theme == .instrument ? p.metaFont(10.5) : .system(size: 12, weight: .semibold))
-                                .foregroundStyle(p.textSecondary)
-
-                            if recorder.isTranslatingFull {
-                                ProgressView().controlSize(.mini)
-                            }
-
-                            Spacer()
-
-                            Toggle("自动", isOn: $recorder.liveFullTranslateEnabled)
-                                .toggleStyle(.switch)
-                                .controlSize(.mini)
-                                .font(.system(size: 11))
-                                .foregroundStyle(p.textSecondary)
-
-                            Button("翻译") {
-                                recorder.retranslateFullTranscript(settings: vm.settings)
-                            }
-                            .buttonStyle(IconChipButtonStyle())
-                            .disabled(recorder.isTranslatingFull || recorder.fullTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                            if !recorder.fullTranslationText.isEmpty || !recorder.liveTranslationText.isEmpty {
-                                Button {
-                                    let combined = [recorder.fullTranslationText, recorder.liveTranslationText]
-                                        .filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                                        .joined(separator: "\n")
-                                    vm.copyToClipboard(combined)
-                                } label: {
-                                    Image(systemName: "doc.on.doc")
-                                }
-                                .buttonStyle(IconChipButtonStyle())
-                            }
-                        }
-
-                        let displayTranslation: String = {
-                            let committed = recorder.fullTranslationText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            let live = recorder.liveTranslationText.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if committed.isEmpty { return live }
-                            if live.isEmpty { return committed }
-                            return committed + "\n" + live
-                        }()
-
-                        if !displayTranslation.isEmpty {
-                            HoverableTranscriptView(
-                                text: displayTranslation,
-                                highlightedTerms: [],
-                                selectedTerm: nil,
-                                accentColor: NSColor(p.accent),
-                                remoteColor: NSColor(p.emerald),
-                                textColor: NSColor(p.textPrimary),
-                                onSelectTerm: { _ in }
-                            )
-                            .frame(height: 126)
-                            .padding(8)
-                            .background(p.bgInput, in: RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous).strokeBorder(p.border, lineWidth: 0.75))
-                        } else {
-                            VStack(alignment: .leading) {
-                                Text("随会议转写实时生成完整中文译文（保留 [对方] / [我] 角色），粘贴字幕后也可点「翻译」...")
-                                    .font(.system(size: 12))
-                                    .foregroundStyle(p.textMuted)
-                                Spacer()
-                            }
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .frame(height: 82)
-                            .padding(10)
-                            .background(p.bgInput, in: RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous))
-                            .overlay(RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous).strokeBorder(p.border, lineWidth: 0.75))
-                        }
-                    }
-
-                    // 4. Auto-Updating Quick Replies
+                    // 3. Auto-Updating Quick Replies
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
-                            Text(tm.theme == .instrument ? "04 // AUTO REPLY" : "可能用到的回复")
+                            Text(tm.theme == .instrument ? "03 // AUTO REPLY" : "可能用到的回复")
                                 .font(tm.theme == .instrument ? p.metaFont(10.5) : .system(size: 12, weight: .semibold))
                                 .foregroundStyle(p.textSecondary)
 
@@ -537,7 +611,7 @@ struct MeetingRecorderView: View {
                         }
 
                         HStack(spacing: 6) {
-                            TextField("想说别的？打中文回车（不打字会自动跟着对话刷新）", text: $vm.meetingIntent)
+                            TextField("想说别的？打中文回车（不打字会自动刷新）", text: $vm.meetingIntent)
                                 .textFieldStyle(.plain)
                                 .font(.system(size: 11.5))
                                 .padding(.horizontal, 9)
@@ -548,7 +622,7 @@ struct MeetingRecorderView: View {
                                     vm.generateMeetingReplies(liveTranscript: recorder.fullTranscript)
                                 }
 
-                            Button("替换") {
+                            Button("生成") {
                                 vm.generateMeetingReplies(liveTranscript: recorder.fullTranscript)
                             }
                             .buttonStyle(IconChipButtonStyle(active: true))
@@ -562,10 +636,10 @@ struct MeetingRecorderView: View {
 
                     EtchedDivider()
 
-                    // 5. End-of-Meeting Archive Action (自动归类 / 指定项目 / 新建项目 + 归档后随时改所属项目)
+                    // 4. Unified End-of-Meeting Archive & Export Bar
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 8) {
-                            Text("归档项目")
+                            Text("归档")
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(p.textSecondary)
 
@@ -579,7 +653,7 @@ struct MeetingRecorderView: View {
                             }
                             .labelsHidden()
                             .pickerStyle(.menu)
-                            .frame(maxWidth: 165)
+                            .frame(maxWidth: 160)
 
                             Spacer()
 
@@ -593,19 +667,60 @@ struct MeetingRecorderView: View {
                             }()
                             let needsNewName = viewUI.archiveProjectSelection == "__NEW__" && viewUI.newArchiveProjectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
-                            Button {
-                                if recorder.exportOriginalAudio() {
-                                    vm.showToast("原音频已存储")
+                            Menu {
+                                if let summary = vm.meetingSummary {
+                                    Button {
+                                        let md = MeetingMarkdownExporter.format(
+                                            summary: summary,
+                                            projectName: linkedProject?.name,
+                                            bookmarks: recorder.bookmarks,
+                                            transcript: recorder.fullTranscript
+                                        )
+                                        vm.copyToClipboard(md, label: "已复制 Markdown 纪要")
+                                    } label: {
+                                        Label("复制 Markdown 纪要", systemImage: "doc.on.doc")
+                                    }
+
+                                    Button {
+                                        let md = MeetingMarkdownExporter.format(
+                                            summary: summary,
+                                            projectName: linkedProject?.name,
+                                            bookmarks: recorder.bookmarks,
+                                            transcript: recorder.fullTranscript
+                                        )
+                                        if MeetingMarkdownExporter.saveMarkdownFile(content: md, suggestedName: summary.headline) {
+                                            vm.showToast("已导出 Markdown 纪要")
+                                        }
+                                    } label: {
+                                        Label("导出 .md 文件...", systemImage: "square.and.arrow.up")
+                                    }
+
+                                    Divider()
                                 }
+
+                                Button {
+                                    if recorder.exportOriginalAudio() {
+                                        vm.showToast("原音频已存储")
+                                    }
+                                } label: {
+                                    Label("存储原音频...", systemImage: "waveform.and.arrow.down")
+                                }
+                                .disabled(recorder.isRecording || recorder.lastRecordingURL == nil)
                             } label: {
                                 HStack(spacing: 4) {
-                                    Image(systemName: "square.and.arrow.down")
-                                    Text("存储原音频")
+                                    Image(systemName: "square.and.arrow.up")
+                                    Text("导出")
                                 }
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(p.textSecondary)
+                                .padding(.horizontal, 9)
+                                .frame(height: 28)
+                                .background(p.bgInput, in: RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous).strokeBorder(p.border, lineWidth: 0.65))
                             }
-                            .buttonStyle(IconChipButtonStyle())
-                            .disabled(recorder.isRecording || recorder.lastRecordingURL == nil)
-                            .help(recorder.isRecording ? "请先停止录音再导出原音频" : "将原始会议录音文件另存到指定位置")
+                            .menuStyle(.borderlessButton)
+                            .fixedSize()
+                            .disabled(vm.meetingSummary == nil && (recorder.isRecording || recorder.lastRecordingURL == nil))
 
                             Button {
                                 vm.summarizeMeeting(
@@ -673,7 +788,7 @@ struct MeetingRecorderView: View {
                                         viewUI.showMoveNewProjectSheet = true
                                     }
                                 } label: {
-                                    Text("修改所属项目 ▾")
+                                    Text("改项目 ▾")
                                         .font(.system(size: 11, weight: .medium))
                                         .foregroundStyle(p.accent)
                                 }
@@ -699,9 +814,9 @@ struct MeetingRecorderView: View {
                 }
                 .padding(16)
             }
-            .frame(minWidth: 380, idealWidth: 440)
+            .frame(minWidth: 380, idealWidth: 445)
 
-            // Right: Real-Time English Catcher (Syncs with Left Hover!)
+            // Right: Focused Real-Time English Catcher
             VStack(spacing: 0) {
                 HStack(spacing: 8) {
                     Text(tm.theme == .instrument ? "LIVE ENGLISH // \(recorder.liveHits.count)" : "实时英文捕捉 (\(recorder.liveHits.count))")
@@ -718,12 +833,12 @@ struct MeetingRecorderView: View {
                                 recorder.selectEnglishTerm(nil)
                             }
                         } label: {
-                            Text("+\(recorder.pendingHits.count) 条新词 · 点击刷新")
+                            Text("+\(recorder.pendingHits.count) 条新词 · 刷新")
                                 .font(.system(size: 10.5, weight: .semibold))
                         }
                         .buttonStyle(IconChipButtonStyle(active: true))
                     } else if recorder.hoveredEnglishTerm != nil {
-                        Button("已锁定 · 取消选中") {
+                        Button("取消锁定") {
                             withAnimation(DS.springSnappy) {
                                 recorder.selectEnglishTerm(nil)
                             }
@@ -733,50 +848,8 @@ struct MeetingRecorderView: View {
 
                     Spacer()
 
-                    if let summary = vm.meetingSummary {
-                        let projName: String? = {
-                            if let pid = recorder.selectedProjectID {
-                                return memoryStore.projects.first(where: { $0.id == pid })?.name
-                            }
-                            return nil
-                        }()
-                        Button {
-                            let md = MeetingMarkdownExporter.format(
-                                summary: summary,
-                                projectName: projName,
-                                bookmarks: recorder.bookmarks,
-                                transcript: recorder.fullTranscript
-                            )
-                            vm.copyToClipboard(md, label: "已复制 Markdown 纪要")
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "doc.on.doc")
-                                Text("复制 MD")
-                            }
-                        }
-                        .buttonStyle(IconChipButtonStyle())
-                        .help("复制格式化 Markdown 会议纪要")
-
-                        Button {
-                            let md = MeetingMarkdownExporter.format(
-                                summary: summary,
-                                projectName: projName,
-                                bookmarks: recorder.bookmarks,
-                                transcript: recorder.fullTranscript
-                            )
-                            if MeetingMarkdownExporter.saveMarkdownFile(content: md, suggestedName: summary.headline) {
-                                vm.showToast("已导出 Markdown 纪要")
-                            }
-                        } label: {
-                            HStack(spacing: 3) {
-                                Image(systemName: "square.and.arrow.up")
-                                Text("导出 .md")
-                            }
-                        }
-                        .buttonStyle(IconChipButtonStyle())
-                        .help("将会议纪要另存为 .md 文件")
-
-                        Button("查看已归档纪要") {
+                    if vm.meetingSummary != nil {
+                        Button("查看纪要") {
                             withAnimation(DS.springTab) { vm.selectedTab = .memory }
                         }
                         .buttonStyle(IconChipButtonStyle(active: true))
@@ -979,6 +1052,7 @@ struct MeetingRecorderView: View {
 
 @MainActor
 final class MeetingRecorderUIState: ObservableObject {
+    @Published var transcriptTab: TranscriptDisplayTab = .original
     @Published var isEditingTranscript: Bool = false
     @Published var archiveProjectSelection: String = "__AUTO__"
     @Published var newArchiveProjectName: String = ""

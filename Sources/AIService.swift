@@ -625,51 +625,131 @@ struct AIService {
         return output
     }
 
-    // MARK: - High-Accuracy Audio Re-transcription (Gemini Native Audio / Local Whisper CLI)
+    // MARK: - High-Accuracy Audio Re-transcription & Transcript Polish (All APIs + Local Whisper)
 
-    static func canAutoRetranscribeAudio(settings: AISettings) -> Bool {
+    static func canAutoRetranscribeAudio(settings: AISettings, hasTranscript: Bool = false) -> Bool {
         if settings.provider == .gemini && settings.isConfigured {
             return true
         }
         if let bin = findLocalWhisperBinary() {
             if bin.hasSuffix("whisper-cli") {
-                return findLocalWhisperModel() != nil
+                if findLocalWhisperModel() != nil { return true }
+            } else {
+                return true
             }
-            return true
         }
-        return false
+        return hasTranscript
     }
 
     static func transcribeAudioHighAccuracy(
-        fileURL: URL,
+        fileURL: URL?,
+        existingTranscript: String = "",
         languageHint: String = "香港粤语与英语混合",
         projectContext: String = "",
         settings: AISettings
     ) async throws -> String {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            throw AIServiceError.custom("找不到录音文件：\(fileURL.lastPathComponent)")
+        let hasValidFile = fileURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        let cleanedExisting = existingTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Path A: Gemini native multimodal audio understanding (direct audio listening)
+        if settings.provider == .gemini && settings.isConfigured, let url = fileURL, hasValidFile {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+               let size = attrs[.size] as? Int64, size <= 18 * 1024 * 1024, size > 8_192 {
+                return try await transcribeAudioWithGemini(
+                    fileURL: url,
+                    languageHint: languageHint,
+                    projectContext: projectContext,
+                    settings: settings
+                )
+            }
         }
 
-        // Path A: Gemini native multimodal audio understanding
-        if settings.provider == .gemini && settings.isConfigured {
-            return try await transcribeAudioWithGemini(
-                fileURL: fileURL,
+        // Path B: Local whisper-cli (with ggml model) or Python whisper
+        if let url = fileURL, hasValidFile, let localWhisper = findLocalWhisperBinary() {
+            let canRunWhisper = !localWhisper.hasSuffix("whisper-cli") || findLocalWhisperModel() != nil
+            if canRunWhisper {
+                let rawWhisper = try await transcribeAudioWithLocalWhisper(
+                    binaryPath: localWhisper,
+                    fileURL: url,
+                    languageHint: languageHint
+                )
+                if settings.isConfigured && !rawWhisper.isEmpty {
+                    return (try? await polishTranscriptHighAccuracy(
+                        transcript: rawWhisper,
+                        languageHint: languageHint,
+                        projectContext: projectContext,
+                        settings: settings
+                    )) ?? rawWhisper
+                }
+                return rawWhisper
+            }
+        }
+
+        // Path C: Use whichever API the user configured (MiMo / OpenAI-compatible / Gemini / Demo) to high-accuracy polish the transcript
+        if !cleanedExisting.isEmpty {
+            return try await polishTranscriptHighAccuracy(
+                transcript: cleanedExisting,
                 languageHint: languageHint,
                 projectContext: projectContext,
                 settings: settings
             )
         }
 
-        // Path B: Optional local whisper-cli / whisper binary
-        if let localWhisper = findLocalWhisperBinary() {
-            return try await transcribeAudioWithLocalWhisper(
-                binaryPath: localWhisper,
-                fileURL: fileURL,
-                languageHint: languageHint
-            )
+        throw AIServiceError.custom("没有可用于高精度重写的录音或转写内容。")
+    }
+
+    /// 调用用户当前配置的任意大模型 API（MiMo / Gemini / OpenAI 兼容）对实时转写稿做高精度纠错与重写
+    static func polishTranscriptHighAccuracy(
+        transcript: String,
+        languageHint: String = "香港粤语与英语混合",
+        projectContext: String = "",
+        settings: AISettings
+    ) async throws -> String {
+        let cleaned = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return "" }
+
+        guard settings.isConfigured else {
+            try await Task.sleep(nanoseconds: 650_000_000)
+            let lines = cleaned.components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                .filter { !$0.isEmpty }
+                .map { line -> String in
+                    var s = line
+                        .replacingOccurrences(of: "  ", with: " ")
+                        .replacingOccurrences(of: " ,", with: "，")
+                    if !s.hasSuffix("。") && !s.hasSuffix("？") && !s.hasSuffix("！") && !s.hasSuffix(".") && !s.hasSuffix("?") {
+                        s += "。"
+                    }
+                    return s
+                }
+            return lines.joined(separator: "\n")
         }
 
-        throw AIServiceError.custom("高精度重转写需要配置 Gemini API Key（支持原生音频理解），或在本机安装 whisper-cli 并放置 ggml 模型文件。")
+        let contextBlock = projectContext.isEmpty ? "" : "\n【项目专有术语与背景（请据此精确还原英文缩写与专有名词）】：\n\(projectContext)\n"
+        let prompt = """
+        你是一名精准的多语种会议速记校对专家（擅长\(languageHint)）。以下是实时语音识别产出的会议初稿，可能存在同音错字、英文职场词被误写为中文谐音、标点缺失或口语卡顿。
+        请对其进行高精度纠错重写，严格要求：
+        1. 原样保留每行的 `[MM:SS]` 时间戳和 `[对方]` / `[我]` 说话人标记，保持逐行对应、不要合并不同说话人的发言。
+        2. 准确还原所有英文职场词、缩写与技术名词（例如 quick sync、align、handoff、Figma、UAT、QA、API、EOD、COB、fallback、sign off 等），修正语音识别谐音错字。
+        3. 保留原话语种与真实语义，补充清晰标点、去除无意义口头禅，不要篡改事实或凭空编造内容。
+        4. 严格只返回合法 JSON（不要 Markdown 代码块）：
+        {
+          "polishedTranscript": "高精度校对重写后的完整逐行文稿"
+        }
+        \(contextBlock)
+        【实时转写初稿】：
+        \(cleaned)
+        """
+
+        let raw = try await callLLM(prompt: prompt, settings: settings)
+        let jsonString = extractJSON(from: raw)
+        guard let data = jsonString.data(using: .utf8) else {
+            throw AIServiceError.decodingFailed("无法编码 JSON 文本")
+        }
+        struct Wrapper: Codable { var polishedTranscript: String }
+        let decoded = try JSONDecoder().decode(Wrapper.self, from: data)
+        let result = decoded.polishedTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        return result.isEmpty ? cleaned : result
     }
 
     private static func transcribeAudioWithGemini(

@@ -906,6 +906,7 @@ final class MemoryViewUIState: NSObject, ObservableObject, AVAudioPlayerDelegate
             do {
                 let text = try await AIService.transcribeAudioHighAccuracy(
                     fileURL: url,
+                    existingTranscript: entry.fullMinutes,
                     projectContext: projCtx,
                     settings: settings
                 )

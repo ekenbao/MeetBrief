@@ -763,7 +763,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
     }
 
     func stopRecording() {
-        let shouldAutoRetranscribe = !isSimulating && elapsedSeconds >= 3
+        let hasContent = !fullTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let shouldAutoRetranscribe = elapsedSeconds >= 2 || hasContent
         isRecording = false
         isSimulating = false
         shouldKeepTranscribing = false
@@ -838,6 +839,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
                     self.refreshSavedFileSize()
                     if let wavURL = recordedURL {
                         self.compressWavToM4AIfNeeded(wavURL: wavURL, autoRetranscribeAfter: shouldAutoRetranscribe)
+                    } else if shouldAutoRetranscribe {
+                        self.triggerAutoRetranscribeIfEligible()
                     }
                 }
             }
@@ -849,11 +852,13 @@ final class MeetingRecorder: NSObject, ObservableObject {
             refreshSavedFileSize()
             if let wavURL = lastRecordingURL {
                 compressWavToM4AIfNeeded(wavURL: wavURL, autoRetranscribeAfter: shouldAutoRetranscribe)
+            } else if shouldAutoRetranscribe {
+                triggerAutoRetranscribeIfEligible()
             }
         }
     }
 
-    /// 录音结束后后台无损/高质量转为 .m4a，完成后若配置了高精度引擎则自动重转写
+    /// 录音结束后后台无损/高质量转为 .m4a，完成后自动调用当前 API（或本地 Whisper）做高精度重写
     private func compressWavToM4AIfNeeded(wavURL: URL, autoRetranscribeAfter: Bool) {
         guard wavURL.pathExtension.lowercased() == "wav",
               FileManager.default.fileExists(atPath: wavURL.path),
@@ -890,7 +895,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
                         self.refreshSavedFileSize()
                     }
                     AppRuntime.shared.memoryStore.updateRecordingPath(from: wavURL.path, to: m4aURL.path)
-                    if autoRetranscribeAfter && AIService.canAutoRetranscribeAudio(settings: self.cachedSettings) {
+                    let hasText = !self.fullTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    if autoRetranscribeAfter && AIService.canAutoRetranscribeAudio(settings: self.cachedSettings, hasTranscript: hasText) {
                         self.triggerAutoRetranscribeIfEligible()
                     } else {
                         self.statusNote = "录音已自动压缩为 .m4a"
@@ -909,12 +915,17 @@ final class MeetingRecorder: NSObject, ObservableObject {
     }
 
     private func triggerAutoRetranscribeIfEligible() {
-        guard !isRecording, !isRetranscribing, !lastSessionWasSimulation else { return }
-        guard AIService.canAutoRetranscribeAudio(settings: cachedSettings) else { return }
-        guard let url = lastRecordingURL,
-              FileManager.default.fileExists(atPath: url.path),
-              let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = attrs[.size] as? Int64, size > 8_192 else { return }
+        guard !isRecording, !isRetranscribing else { return }
+        let hasText = !fullTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let hasAudio: Bool = {
+            guard let url = lastRecordingURL,
+                  FileManager.default.fileExists(atPath: url.path),
+                  let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let size = attrs[.size] as? Int64 else { return false }
+            return size > 8_192
+        }()
+        guard hasText || hasAudio else { return }
+        guard AIService.canAutoRetranscribeAudio(settings: cachedSettings, hasTranscript: hasText) else { return }
         retranscribeLastRecordingHighAccuracy(settings: cachedSettings, silentOnFailure: true)
     }
 
@@ -1020,15 +1031,19 @@ final class MeetingRecorder: NSObject, ObservableObject {
         }
     }
 
-    /// 会后自动高精度音频重转写（Gemini 原生音频 / 本地 Whisper CLI）
+    /// 会后自动高精度重写/重转写（自动适配 Gemini 音频 / 本地 Whisper / 当前已配置的任意大模型 API）
     func retranscribeLastRecordingHighAccuracy(settings: AISettings, silentOnFailure: Bool = false) {
-        guard let url = lastRecordingURL, FileManager.default.fileExists(atPath: url.path) else {
-            if !silentOnFailure { errorMessage = "当前没有可重转写的录音文件。" }
+        let existing = fullTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        let audioURL = lastRecordingURL
+        let hasAudio = audioURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        guard hasAudio || !existing.isEmpty else {
+            if !silentOnFailure { errorMessage = "当前没有可重写的录音或转写内容。" }
             return
         }
         if !silentOnFailure { errorMessage = nil }
         isRetranscribing = true
-        statusNote = "正在自动高精度重转写..."
+        let engineLabel = settings.isConfigured ? settings.provider.rawValue : "演示模式"
+        statusNote = "正在高精度重写（\(engineLabel)）..."
         cachedSettings = settings
         let projectCtx = AppRuntime.shared.memoryStore.projectContextPrompt(
             projectID: selectedProjectID,
@@ -1040,7 +1055,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
             guard let self = self else { return }
             do {
                 let text = try await AIService.transcribeAudioHighAccuracy(
-                    fileURL: url,
+                    fileURL: hasAudio ? audioURL : nil,
+                    existingTranscript: existing,
                     languageHint: self.language.rawValue,
                     projectContext: projectCtx,
                     settings: settings
@@ -1050,7 +1066,8 @@ final class MeetingRecorder: NSObject, ObservableObject {
                     self.transcriptText = text
                     self.fullTranslationText = ""
                     self.isRetranscribing = false
-                    self.statusNote = "已完成高精度重转写"
+                    let doneLabel = "已完成高精度重写（\(engineLabel)）"
+                    self.statusNote = doneLabel
                     if self.liveTranslateEnabled {
                         self.scanAndTranslateEnglish(in: text, speaker: "高精度")
                     }
@@ -1058,9 +1075,9 @@ final class MeetingRecorder: NSObject, ObservableObject {
                         self.retranslateFullTranscript(settings: settings)
                     }
                     Task { [weak self] in
-                        try? await Task.sleep(nanoseconds: 3_000_000_000)
+                        try? await Task.sleep(nanoseconds: 3_500_000_000)
                         await MainActor.run {
-                            if self?.statusNote == "已完成高精度重转写" { self?.statusNote = nil }
+                            if self?.statusNote == doneLabel { self?.statusNote = nil }
                         }
                     }
                 }
