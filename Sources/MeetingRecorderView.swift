@@ -584,22 +584,6 @@ struct MeetingRecorderView: View {
                             let needsNewName = viewUI.archiveProjectSelection == "__NEW__" && viewUI.newArchiveProjectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
 
                             Button {
-                                recorder.retranscribeLastRecordingHighAccuracy(settings: vm.settings)
-                            } label: {
-                                HStack(spacing: 4) {
-                                    if recorder.isRetranscribing {
-                                        ProgressView().controlSize(.mini)
-                                    } else {
-                                        Image(systemName: "sparkles")
-                                    }
-                                    Text(recorder.isRetranscribing ? "重转写中" : "高精度重转写")
-                                }
-                            }
-                            .buttonStyle(IconChipButtonStyle())
-                            .disabled(recorder.isRecording || recorder.isRetranscribing || recorder.lastRecordingURL == nil)
-                            .help("使用 Gemini 原生音频理解（或本地 Whisper）对完整录音做高精度双语校对转写")
-
-                            Button {
                                 if recorder.exportOriginalAudio() {
                                     vm.showToast("原音频已存储")
                                 }

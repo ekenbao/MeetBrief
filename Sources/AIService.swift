@@ -627,6 +627,13 @@ struct AIService {
 
     // MARK: - High-Accuracy Audio Re-transcription (Gemini Native Audio / Local Whisper CLI)
 
+    static func canAutoRetranscribeAudio(settings: AISettings) -> Bool {
+        if settings.provider == .gemini && settings.isConfigured {
+            return true
+        }
+        return findLocalWhisperBinary() != nil
+    }
+
     static func transcribeAudioHighAccuracy(
         fileURL: URL,
         languageHint: String = "香港粤语与英语混合",
