@@ -214,15 +214,18 @@ struct MeetingRecorderView: View {
                                     HStack(spacing: 4) {
                                         Image(systemName: "ellipsis.circle")
                                         Text("更多")
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 8.5, weight: .semibold))
                                     }
                                     .font(.system(size: 11.5, weight: .medium))
                                     .foregroundStyle(p.textSecondary)
                                     .padding(.horizontal, 9)
-                                    .frame(height: 28)
+                                    .frame(height: 26)
                                     .background(p.bgInput, in: RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous))
                                     .overlay(RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous).strokeBorder(p.border, lineWidth: 0.65))
                                 }
                                 .menuStyle(.borderlessButton)
+                                .menuIndicator(.hidden)
                                 .fixedSize()
                             }
 
@@ -397,6 +400,7 @@ struct MeetingRecorderView: View {
                                     .overlay(RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous).strokeBorder(p.border, lineWidth: 0.6))
                             }
                             .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
                             .fixedSize()
                         }
 
@@ -706,15 +710,18 @@ struct MeetingRecorderView: View {
                                 HStack(spacing: 4) {
                                     Image(systemName: "square.and.arrow.up")
                                     Text("导出")
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 8.5, weight: .semibold))
                                 }
                                 .font(.system(size: 11.5, weight: .medium))
                                 .foregroundStyle(p.textSecondary)
                                 .padding(.horizontal, 9)
-                                .frame(height: 28)
+                                .frame(height: 26)
                                 .background(p.bgInput, in: RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous))
                                 .overlay(RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous).strokeBorder(p.border, lineWidth: 0.65))
                             }
                             .menuStyle(.borderlessButton)
+                            .menuIndicator(.hidden)
                             .fixedSize()
                             .disabled(vm.meetingSummary == nil && (recorder.isRecording || recorder.lastRecordingURL == nil))
 
@@ -784,11 +791,20 @@ struct MeetingRecorderView: View {
                                         viewUI.showMoveNewProjectSheet = true
                                     }
                                 } label: {
-                                    Text("改项目 ▾")
-                                        .font(.system(size: 11, weight: .medium))
-                                        .foregroundStyle(p.accent)
+                                    HStack(spacing: 3) {
+                                        Text("改项目")
+                                        Image(systemName: "chevron.down")
+                                            .font(.system(size: 8.5, weight: .semibold))
+                                    }
+                                    .font(.system(size: 11, weight: .medium, design: tm.theme == .instrument ? .monospaced : .default))
+                                    .foregroundStyle(p.accent)
+                                    .padding(.horizontal, 8)
+                                    .frame(height: 26)
+                                    .background(p.accent.opacity(0.12), in: RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous))
+                                    .overlay(RoundedRectangle(cornerRadius: p.smallRadius, style: .continuous).strokeBorder(p.accent.opacity(0.35), lineWidth: 0.65))
                                 }
                                 .menuStyle(.borderlessButton)
+                                .menuIndicator(.hidden)
                                 .fixedSize()
 
                                 Button("查看") {
