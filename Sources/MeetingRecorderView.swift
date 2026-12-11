@@ -238,13 +238,23 @@ struct MeetingRecorderView: View {
                                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(p.amber)
                                 Text(err).font(.caption).foregroundStyle(p.textPrimary)
                                 Spacer()
-                                Button("权限设置") {
-                                    let target = recorder.source == .microphone
-                                        ? "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
-                                        : "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-                                    if let url = URL(string: target) { NSWorkspace.shared.open(url) }
+                                if err.contains("权限") || err.contains("未授权") {
+                                    Button("权限设置") {
+                                        let target = recorder.source == .microphone
+                                            ? "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+                                            : "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+                                        if let url = URL(string: target) { NSWorkspace.shared.open(url) }
+                                    }
+                                    .buttonStyle(IconChipButtonStyle(active: true))
+                                } else {
+                                    Button {
+                                        recorder.errorMessage = nil
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 10, weight: .semibold))
+                                    }
+                                    .buttonStyle(IconChipButtonStyle())
                                 }
-                                .buttonStyle(IconChipButtonStyle(active: true))
                             }
                         }
                     }

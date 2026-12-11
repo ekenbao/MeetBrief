@@ -631,7 +631,13 @@ struct AIService {
         if settings.provider == .gemini && settings.isConfigured {
             return true
         }
-        return findLocalWhisperBinary() != nil
+        if let bin = findLocalWhisperBinary() {
+            if bin.hasSuffix("whisper-cli") {
+                return findLocalWhisperModel() != nil
+            }
+            return true
+        }
+        return false
     }
 
     static func transcribeAudioHighAccuracy(
@@ -656,10 +662,14 @@ struct AIService {
 
         // Path B: Optional local whisper-cli / whisper binary
         if let localWhisper = findLocalWhisperBinary() {
-            return try await transcribeAudioWithLocalWhisper(binaryPath: localWhisper, fileURL: fileURL)
+            return try await transcribeAudioWithLocalWhisper(
+                binaryPath: localWhisper,
+                fileURL: fileURL,
+                languageHint: languageHint
+            )
         }
 
-        throw AIServiceError.custom("高精度重转写需要配置 Gemini API Key（支持原生音频理解），或在本机安装 whisper-cli / whisper。")
+        throw AIServiceError.custom("高精度重转写需要配置 Gemini API Key（支持原生音频理解），或在本机安装 whisper-cli 并放置 ggml 模型文件。")
     }
 
     private static func transcribeAudioWithGemini(
@@ -763,29 +773,115 @@ struct AIService {
         return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
-    private static func transcribeAudioWithLocalWhisper(binaryPath: String, fileURL: URL) async throws -> String {
-        try await withCheckedThrowingContinuation { continuation in
+    private static func findLocalWhisperModel() -> String? {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let appSupport = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+        var searchDirs: [URL] = [
+            home.appendingPathComponent("models"),
+            home.appendingPathComponent(".cache/whisper"),
+            home.appendingPathComponent(".whisper"),
+            URL(fileURLWithPath: "/opt/homebrew/share/whisper-cpp"),
+            URL(fileURLWithPath: "/opt/homebrew/opt/whisper-cpp/share/whisper-cpp"),
+            URL(fileURLWithPath: "/usr/local/share/whisper-cpp")
+        ]
+        if let support = appSupport {
+            searchDirs.insert(support.appendingPathComponent("MeetBrief/Models"), at: 0)
+        }
+
+        let preferredOrder = [
+            "ggml-large-v3-turbo", "ggml-large-v3", "ggml-medium",
+            "ggml-small", "ggml-base", "ggml-tiny"
+        ]
+
+        var foundBins: [URL] = []
+        for dir in searchDirs {
+            guard let files = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) else { continue }
+            for f in files where f.pathExtension.lowercased() == "bin" && f.lastPathComponent.hasPrefix("ggml-") {
+                foundBins.append(f)
+            }
+        }
+        guard !foundBins.isEmpty else { return nil }
+
+        // 优先选择多语种模型（不含 .en），按精度从高到低排序
+        let multilingual = foundBins.filter { !$0.lastPathComponent.contains(".en.") }
+        let pool = multilingual.isEmpty ? foundBins : multilingual
+        for prefix in preferredOrder {
+            if let match = pool.first(where: { $0.lastPathComponent.hasPrefix(prefix) }) {
+                return match.path
+            }
+        }
+        return pool.first?.path
+    }
+
+    private static func transcribeAudioWithLocalWhisper(
+        binaryPath: String,
+        fileURL: URL,
+        languageHint: String
+    ) async throws -> String {
+        let isWhisperCpp = binaryPath.hasSuffix("whisper-cli")
+        var modelPath: String? = nil
+        if isWhisperCpp {
+            guard let found = findLocalWhisperModel() else {
+                throw AIServiceError.custom("已检测到 whisper-cli，但未找到 ggml 模型文件。请将 ggml-small.bin 等模型放入 ~/Library/Application Support/MeetBrief/Models/，或在设置中切换为 Gemini。")
+            }
+            modelPath = found
+        }
+
+        return try await withCheckedThrowingContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
+                let tmpDir = FileManager.default.temporaryDirectory
+                var inputURL = fileURL
+                var tempWavURL: URL? = nil
+                defer {
+                    if let tmp = tempWavURL {
+                        try? FileManager.default.removeItem(at: tmp)
+                    }
+                }
+
+                // whisper-cli 仅支持 wav/mp3/flac/ogg；若是 .m4a/.caf 自动用系统 afconvert 转成 16kHz 单声道 wav
+                if isWhisperCpp {
+                    let ext = fileURL.pathExtension.lowercased()
+                    if !["wav", "mp3", "flac", "ogg"].contains(ext) {
+                        let converted = tmpDir.appendingPathComponent("meetbrief_whisper_\(UUID().uuidString).wav")
+                        let conv = Process()
+                        conv.executableURL = URL(fileURLWithPath: "/usr/bin/afconvert")
+                        conv.arguments = ["-f", "WAVE", "-d", "LEI16@16000", "-c", "1", fileURL.path, converted.path]
+                        if (try? conv.run()) != nil {
+                            conv.waitUntilExit()
+                            if conv.terminationStatus == 0 && FileManager.default.fileExists(atPath: converted.path) {
+                                inputURL = converted
+                                tempWavURL = converted
+                            }
+                        }
+                    }
+                }
+
                 let proc = Process()
                 proc.executableURL = URL(fileURLWithPath: binaryPath)
-                let tmpDir = FileManager.default.temporaryDirectory
-                if binaryPath.hasSuffix("whisper-cli") {
-                    proc.arguments = ["-f", fileURL.path, "--no-timestamps"]
+                if isWhisperCpp, let mPath = modelPath {
+                    let langArg = languageHint.contains("英") && !languageHint.contains("粤") ? "en" : "auto"
+                    proc.arguments = ["-m", mPath, "-f", inputURL.path, "-l", langArg, "--no-timestamps"]
                 } else {
-                    proc.arguments = [fileURL.path, "--output_format", "txt", "--output_dir", tmpDir.path]
+                    proc.arguments = [inputURL.path, "--output_format", "txt", "--output_dir", tmpDir.path]
                 }
-                let pipe = Pipe()
-                proc.standardOutput = pipe
-                proc.standardError = pipe
+
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                proc.standardOutput = outPipe
+                proc.standardError = errPipe
                 do {
                     try proc.run()
                     proc.waitUntilExit()
-                    let outData = pipe.fileHandleForReading.readDataToEndOfFile()
+                    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+                    let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
                     let outText = String(data: outData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    let errText = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                     if proc.terminationStatus == 0 && !outText.isEmpty {
                         continuation.resume(returning: outText)
                     } else {
-                        continuation.resume(throwing: AIServiceError.custom("本地 Whisper 执行失败：\(String(outText.prefix(200)))"))
+                        let detail = errText.isEmpty ? outText : errText
+                        continuation.resume(throwing: AIServiceError.custom("本地 Whisper 执行失败：\(String(detail.prefix(200)))"))
                     }
                 } catch {
                     continuation.resume(throwing: AIServiceError.custom("无法启动本地 Whisper：\(error.localizedDescription)"))
